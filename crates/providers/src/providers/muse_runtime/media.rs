@@ -17,6 +17,62 @@ pub(super) struct MediaHandle {
     pub size: u64,
 }
 
+async fn image_sources(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Vec<String>, String> {
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await {
+            return Err("Chromium Runtime 已停止".to_string());
+        }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let expression = r#"JSON.stringify((() => {
+        const roots = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"],div[class*="hatch-agent-bubble-bg"]')]
+            .filter(node => !node.closest('form,[class*="chat-user-bubble"],[class*="group/msg"]'));
+        const sources = [];
+        for (const root of roots) for (const image of root.querySelectorAll('img')) {
+            const src = image.currentSrc || image.src || '';
+            if (src && !sources.includes(src)) sources.push(src);
+        }
+        return sources;
+    })())"#;
+    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":expression,"returnByValue":true
+    })).await?;
+    let value = evaluated["result"]["value"].as_str().unwrap_or("[]");
+    serde_json::from_str::<Vec<String>>(value)
+        .map_err(|_| "Muse 图片附件列表格式无效".to_string())
+}
+
+pub(super) async fn generate_image(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    prompt: &str,
+) -> Result<Value, String> {
+    if prompt.trim().is_empty() || prompt.len() > 32 * 1024 {
+        return Err("图片提示词为空或超过 32 KiB 限制".to_string());
+    }
+    let baseline = image_sources(browser, account_key).await?;
+    let message = format!(
+        "Generate an image. Create the image itself rather than only describing it. Image prompt: {}",
+        prompt
+    );
+    let _assistant_text = super::chat::send(browser, account_key, &message).await?;
+    let current = image_sources(browser, account_key).await?;
+    if !current.iter().any(|source| !baseline.contains(source)) {
+        return Err("Muse 回复已结束，但没有检测到本次请求产生的新图片附件".to_string());
+    }
+    let mut prepared = prepare_latest_image(browser, account_key).await?;
+    prepared["generated"] = json!(true);
+    Ok(prepared)
+}
+
 pub(super) async fn prepare_latest_image(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
