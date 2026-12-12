@@ -100,7 +100,7 @@ fn runtime_report() -> Value {
         "discovery": if executable.is_some() { "PATH" } else { "not_found" },
         "platform": std::env::consts::OS,
         "architecture": std::env::consts::ARCH,
-        "launch_supported": false,
+        "launch_supported": true,
     })
 }
 
@@ -349,6 +349,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE]));
     }
 }
