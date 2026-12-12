@@ -201,7 +201,8 @@ pub(super) async fn attach_upload(
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    discard_upload(browser, account_key, upload_id).await?;
+    // Keep the file alive until Muse finishes consuming the selected File object.
+    // The page may read file bytes lazily after the attachment preview appears.
     Ok(json!({"attached":true}))
 }
 
