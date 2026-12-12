@@ -140,7 +140,7 @@ Runtime 必须做到：
 | 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | `.muse.ai` 域作用域、过期时间保留、过期 hatch_sess 拒绝；真实 Chrome 双账号 Cookie jar 隔离测试通过（run 48933882811）；Muse 登录态尚未验证 |
 | 每账号 HTTP / SOCKS5 代理 | 宿主代理投影 + CDP `proxyServer` | 真实 Chrome 本地代理路由测试通过；目前仅无认证 HTTP/SOCKS5 和显式直连；认证/系统代理 fail-closed |
 | Muse 页面文本提交/回复读取 | 原生 `chat.send` 固定 CDP 流程 | 已实现受限 helper；真实 Muse 登录验收待完成 |
-| OpenAI Images 生成 | `images.generate` + `images.v1` | 已接入宿主 Images 管线；逻辑模型 `muse-image`；当前仅 `n=1`；真实 Muse 账号验收待做 |\n| 图片结果传输 | `media.prepare_latest_image` + `media.read_chunk` + `media.clear` + `resources.v1` | 浏览器 Blob 每块 48 KiB，写入宿主资源句柄，单图上限 32 MiB；模拟 Chromium 测试待 CI |\n| 图片编辑 / 参考素材上传 | Muse 页面素材上传流程 + 宿主资源 API | 待实现 |
+| OpenAI Images 生成 | `images.generate` + `images.v1` | 已接入宿主 Images 管线；逻辑模型 `muse-image`；当前仅 `n=1`；真实 Muse 账号验收待做 |\n| OpenAI Images 编辑 | `images.edit` + `media.upload_*` | 已实现 1–16 张参考图上传、MIME/大小/签名校验、账号隔离临时文件和 CDP 附加；真实 Muse 账号验收待做 |\n| 图片结果传输 | `media.prepare_latest_image` + `media.read_chunk` + `media.clear` + `resources.v1` | 浏览器 Blob 每块 48 KiB，写入宿主资源句柄，单图上限 32 MiB；模拟 Chromium 测试待 CI |\n| 图片编辑 / 参考素材上传 | Muse 页面素材上传流程 + 宿主资源 API | 待实现 |
 | Videos / 状态 / 取消 / 取片 | 新增 `provider.media-tasks.v1` | 宿主协议阻塞 |
 | Session 检查 / Cookie 轮换 / VM 唤醒 | helper 真实执行并 CAS 写回 | Session 检查与 CAS 写回代码已实现；显式刷新能力已声明，仍待宿主 UI 实际触发与真实 Muse 账号验收；VM 唤醒未实现 |
 | Chrome Cookie 导入扩展 | 授权桌面流程或跨端粘贴导入 | 待设计 |
@@ -166,7 +166,7 @@ Runtime 必须做到：
 - 完成首字节、结束标记、超时、取消和账号隔离测试。
 
 ### Phase 3 — 图片与视频
-- 已接入 OpenAI Images 生成路由，使用 `images.v1` 和宿主 `resources.v1` 资源句柄；下一步完成 CI、真实 Muse 账号验收、图像尺寸/质量参数策略和编辑参考素材上传。
+- 已接入 OpenAI Images 生成与参考图编辑路由，使用 `images.v1`、`resources.v1` 和隔离 CDP 文件上传；下一步完成 CI、真实 Muse 账号验收，并校准尺寸/质量/风格参数与 Muse 页面实际行为。
 - 设计并实现 `provider.media-tasks.v1`，再接视频提交、轮询、取消和 Range 取片。
 
 ### Phase 4 — 管理与跨平台
