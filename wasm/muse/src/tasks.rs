@@ -113,7 +113,14 @@ pub fn run(params: &Value) -> Result<Value> {
             let preview = result["latest"]["prompt_preview"].as_str().unwrap_or("暂无记录");
             let mime = result["latest"]["mime"].as_str().unwrap_or("未知格式");
             let bytes = result["latest"]["size_bytes"].as_u64().unwrap_or(0);
-            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；宿主持久化媒体文件：{asset_count} 个；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}。")))
+            let assets_preview = result["assets"].as_array().map(|items| items.iter().take(10)
+                .map(|asset| format!("{}（{}，{} 字节）",
+                    asset["resource_id"].as_str().unwrap_or("未知 ID"),
+                    asset["mime_type"].as_str().unwrap_or("未知格式"),
+                    asset["byte_length"].as_u64().unwrap_or(0)))
+                .collect::<Vec<_>>().join("；"))
+                .filter(|value| !value.is_empty()).unwrap_or_else(|| "暂无已封存媒体文件".into());
+            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；宿主持久化媒体文件：{asset_count} 个（当前最多展示 10 个）；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}；媒体资源：{assets_preview}。")))
         }
         MEDIA_HISTORY_CLEAR => {
             let result = super::media_admin::clear()?;
