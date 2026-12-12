@@ -51,7 +51,7 @@ fn metadata() -> Value {
             "kind": "image",
             "output_modalities": ["image"],
             "supports_image_generation": true,
-            "supports_image_editing": false
+            "supports_image_editing": true
         }]
     })
 }
@@ -243,7 +243,98 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
     Ok(json!({"resource":resource.id}))
 }
 
-fn generate_image_prompt(prompt: &str) -> Result<Value> {
+fn upload_reference_images(account_key: &str, references: &[Value]) -> Result<()> {
+    use base64::Engine as _;
+    let clear = || sdk::native_call("muse.browser.v1", "media.clear_uploads", json!({"account_key":account_key}));
+    clear()?;
+    if references.is_empty() { return Ok(()); }
+    if references.len() > 16 {
+        return Err(Error::http(400, "Muse 图片编辑最多支持 16 张参考图"));
+    }
+    let result = (|| -> Result<()> {
+        let mut total = 0_usize;
+        for (index, reference) in references.iter().enumerate() {
+            let url = reference["image_url"].as_str()
+                .ok_or_else(|| Error::http(400, "参考图缺少 image_url"))?;
+            let data_url = url.strip_prefix("data:")
+                .ok_or_else(|| Error::http(400, "Muse 图片编辑只接受宿主校验后的 data URL"))?;
+            let (metadata, encoded) = data_url.split_once(',')
+                .ok_or_else(|| Error::http(400, "参考图 data URL 格式无效"))?;
+            let mime = metadata.strip_suffix(";base64")
+                .filter(|mime| matches!(*mime, "image/png" | "image/jpeg" | "image/webp"))
+                .ok_or_else(|| Error::http(400, "参考图仅支持 PNG/JPEG/WebP Base64"))?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+                .map_err(|_| Error::http(400, "参考图 Base64 无效"))?;
+            let valid_signature = match mime {
+                "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+                _ => false
+            };
+            if !valid_signature || bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+                return Err(Error::http(400, "参考图内容与 MIME 不匹配，或超过 10 MiB"));
+            }
+            total = total.saturating_add(bytes.len());
+            if total > 14 * 1024 * 1024 {
+                return Err(Error::http(400, "参考图总大小超过 14 MiB"));
+            }
+            let upload_id = format!("ref-{index}");
+            sdk::native_call("muse.browser.v1", "media.upload_begin", json!({
+                "account_key":account_key,"upload_id":upload_id,"mime":mime,"size":bytes.len()
+            }))?;
+            let mut offset = 0_usize;
+            while offset < bytes.len() {
+                let end = (offset + 48 * 1024).min(bytes.len());
+                let encoded_chunk = base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]);
+                let chunk = sdk::native_call("muse.browser.v1", "media.upload_chunk", json!({
+                    "account_key":account_key,"upload_id":upload_id,"offset":offset,"data":encoded_chunk
+                }))?;
+                if chunk["next_offset"].as_u64() != Some(end as u64)
+                    || chunk["complete"] != (end == bytes.len())
+                {
+                    return Err(Error::http(502, "参考图分块上传确认不一致"));
+                }
+                offset = end;
+            }
+            let attached = sdk::native_call("muse.browser.v1", "media.upload_attach", json!({
+                "account_key":account_key,"upload_id":upload_id
+            }))?;
+            if attached["attached"] != true {
+                return Err(Error::http(502, "Muse 未确认参考图已附加"));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() { let _ = clear(); }
+    result
+}
+
+fn image_prompt_from_body(body: &Value) -> Result<String> {
+    let prompt = body["prompt"].as_str()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 512)
+        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
+    if body["n"].as_u64().is_some_and(|count| count != 1) {
+        return Err(Error::http(400, "Muse 图片生成当前每次只支持 n=1"));
+    }
+    if body["background"].as_str().is_some_and(|value| value != "auto")
+        || body["moderation"].as_str().is_some_and(|value| value != "auto")
+    {
+        return Err(Error::http(400, "Muse 图片通道暂只支持默认背景和默认审核策略"));
+    }
+    let mut expanded = prompt.to_string();
+    if let Some(size) = body["size"].as_str().filter(|value| *value != "auto") {
+        expanded.push_str(&format!("\nRequested image dimensions: {size}."));
+    }
+    if let Some(quality) = body["quality"].as_str().filter(|value| *value != "auto") {
+        expanded.push_str(&format!("\nRequested rendering quality: {quality}."));
+    }
+    if let Some(style) = body["style"].as_str() {
+        expanded.push_str(&format!("\nRequested visual style: {style}."));
+    }
+    Ok(expanded)
+}
+
+fn generate_image_prompt(prompt: &str, references: &[Value]) -> Result<Value> {
     let prompt = prompt.trim();
     if prompt.is_empty() || prompt.len() > 32 * 1024 - 128 {
         return Err(Error::http(400, "图片提示词为空或超过 32 KiB 限制"));
@@ -278,6 +369,7 @@ fn generate_image_prompt(prompt: &str) -> Result<Value> {
         Some("logged_out") => return Err(Error::http(401, "Muse Cookie 已失效，请重新登录后导入")),
         _ => return Err(Error::http(503, "Muse 登录状态暂时无法确认；未发送图片生成请求")),
     }
+    upload_reference_images(ACCOUNT_KEY, references)?;
     let generated = sdk::native_call("muse.browser.v1", "media.generate_image", json!({
         "account_key":ACCOUNT_KEY,
         "prompt":prompt
@@ -290,36 +382,25 @@ fn generate_image(params: &Value) -> Result<Value> {
     let prompt = params["payload"]["prompt"].as_str()
         .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
         .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
-    generate_image_prompt(prompt)
+    generate_image_prompt(prompt, &[])
 }
 
 fn images_generate(params: &Value) -> Result<Value> {
     let body = &params["body"];
-    let prompt = body["prompt"].as_str()
-        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
-        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
-    if body["n"].as_u64().is_some_and(|count| count != 1) {
-        return Err(Error::http(400, "Muse 图片生成当前每次只支持 n=1"));
-    }
-    if body["background"].as_str().is_some_and(|value| value != "auto")
-        || body["moderation"].as_str().is_some_and(|value| value != "auto")
-    {
-        return Err(Error::http(400, "Muse 图片通道暂只支持默认背景和默认审核策略"));
-    }
-    let mut expanded_prompt = prompt.to_string();
-    if let Some(size) = body["size"].as_str().filter(|value| *value != "auto") {
-        expanded_prompt.push_str(&format!("\nRequested image dimensions: {size}."));
-    }
-    if let Some(quality) = body["quality"].as_str().filter(|value| *value != "auto") {
-        expanded_prompt.push_str(&format!("\nRequested rendering quality: {quality}."));
-    }
-    if let Some(style) = body["style"].as_str() {
-        expanded_prompt.push_str(&format!("\nRequested visual style: {style}."));
-    }
-    let mut result = generate_image_prompt(&expanded_prompt)?;
-    if let Some(model) = body["model"].as_str() {
-        result["model"] = json!(model);
-    }
+    let prompt = image_prompt_from_body(body)?;
+    let mut result = generate_image_prompt(&prompt, &[])?;
+    if let Some(model) = body["model"].as_str() { result["model"] = json!(model); }
+    Ok(result)
+}
+
+fn images_edit(params: &Value) -> Result<Value> {
+    let body = &params["body"];
+    let prompt = image_prompt_from_body(body)?;
+    let references = body["images"].as_array()
+        .filter(|images| !images.is_empty() && images.len() <= 16)
+        .ok_or_else(|| Error::http(400, "Muse 图片编辑需要 1 到 16 张参考图"))?;
+    let mut result = generate_image_prompt(&prompt, references)?;
+    if let Some(model) = body["model"].as_str() { result["model"] = json!(model); }
     Ok(result)
 }
 
@@ -332,7 +413,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "account.view" => Ok(account::view(&params["secret"])),
         "conversation" => { chat::forward(&params)?; Ok(Value::Null) },
         "images.generate" => images_generate(&params),
-        "images.edit" => Err(Error::http(501, "Muse 图片编辑和参考素材上传尚未接入")),
+        "images.edit" => images_edit(&params),
         // Explicit refresh entry point. The host-bound account context supplies
         // the trusted account identity to every native helper operation.
         "token.refresh" => refresh_session(&params),
@@ -411,8 +492,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         },
         "images.capabilities" => Ok(json!({
             "generation": true,
-            "editing": false,
-            "reason": "Muse 图片生成已接入受控浏览器和宿主资源通道；真实账号验收仍待完成"
+            "editing": true,
+            "reason": "Muse 图片生成和参考图编辑已接入受控浏览器与宿主资源通道；真实账号验收仍待完成"
         })),
         _ => Err(Error::unsupported()),
     }
