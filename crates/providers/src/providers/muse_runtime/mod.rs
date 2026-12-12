@@ -751,6 +751,11 @@ mod tests {
         set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a-updated"}), None)
             .await.expect("first account Cookie refresh should clear stale entries");
 
+        let readback = get_context_cookies(&browser, "account-a").await
+            .expect("host-scoped Cookie readback should succeed");
+        assert_eq!(readback["cookies"]["hatch_sess"], "session-a-updated");
+        assert!(readback["cookies"].get("stale_cookie").is_none());
+
         let (port, first_id, second_id) = {
             let slot = browser.lock().await;
             let runtime = slot.as_ref().expect("Chromium runtime should remain active");
