@@ -65,9 +65,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("context.dispose") => "context.dispose",
                 Some("context.set_cookies") => "context.set_cookies",
                 Some("session.verify") => "session.verify",
+                Some("context.get_cookies") => "context.get_cookies",
                 _ => return Err(Error::unsupported()),
             };
-            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" {
+            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
                 json!({"account_key":key})
