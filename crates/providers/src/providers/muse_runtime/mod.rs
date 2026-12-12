@@ -683,6 +683,19 @@ mod tests {
             let runtime = slot.as_ref().expect("Chromium runtime should remain active");
             (runtime.port, runtime.contexts["account-a"].id.clone(), runtime.contexts["account-b"].id.clone())
         };
+        let target = cdp_command(port, "Target.createTarget", json!({
+            "url":"about:blank", "browserContextId":first_id
+        })).await.expect("a page should be created inside the first account context");
+        let target_id = target["targetId"].as_str().expect("target id").to_string();
+        cdp_command_for_target(port, &target_id, "Page.enable", json!({}))
+            .await.expect("target-scoped Page.enable should work");
+        cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
+            .await.expect("target-scoped Runtime.enable should work");
+        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":"document.readyState", "returnByValue":true
+        })).await.expect("target-scoped Runtime.evaluate should work");
+        assert_eq!(evaluated["result"]["result"]["value"], "complete");
+
         let first = cdp_command(port, "Storage.getCookies", json!({"browserContextId":first_id}))
             .await.expect("first account Cookie jar should be readable");
         let second = cdp_command(port, "Storage.getCookies", json!({"browserContextId":second_id}))
@@ -797,6 +810,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY]));
     }
 }
