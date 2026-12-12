@@ -301,7 +301,6 @@ fn process_task(task: &Value) -> Result<bool> {
 /// Called by the account-scoped scheduled worker; it never replays a processing task after restart.
 pub fn run_worker() -> Result<Value> {
     let _lock = sdk::AccountLock::acquire()?;
-    let _record = account_record()?;
     // One request body can be up to 32 KiB; keep the helper response comfortably
     // below the 256 KiB native-call envelope and process one task per lease.
     let response = sdk::native_call(TASKS_HELPER, "task.list_recoverable", json!({
