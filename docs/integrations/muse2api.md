@@ -120,7 +120,7 @@ Runtime 必须做到：
 - `src/lib.rs`：Provider 入口，明确关闭 chat / images / videos 能力；
 - `src/account.rs`：本地 Cookie 字符串 / JSON / Base64 文本导入，要求 `hatch_sess`，限制大小与数量，公开视图不回显 Cookie。
 
-账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号、在线验证和 Cookie 自动轮换仍未实现。
+账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号、在线验证和 Cookie 自动轮换仍未实现。\n\n新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）和 `browser.stop`（停止进程并清理 profile）；Provider shutdown 同样回收运行时。WASM 的 `admin.action` 可经 `native_call` 调用这三项操作。Helper 不接受自定义启动参数，也不回传本机完整路径。\n\n原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展的 CI 正在运行；此前 WASM capability/action 检查通过 run 48928777102。
 
 ## 6. 功能迁移矩阵
 
