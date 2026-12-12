@@ -3,7 +3,6 @@
 use super::{cdp_command_for_target, valid_account_key, BrowserRuntime};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use tokio::sync::Mutex;
 
 const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
@@ -55,7 +54,7 @@ pub(super) async fn generate_image(
     account_key: &str,
     prompt: &str,
 ) -> Result<Value, String> {
-    if prompt.trim().is_empty() || prompt.len() > 32 * 1024 {
+    if prompt.trim().is_empty() || prompt.len() > 32 * 1024 - 128 {
         return Err("图片提示词为空或超过 32 KiB 限制".to_string());
     }
     let baseline = image_sources(browser, account_key).await?;
@@ -264,7 +263,6 @@ pub(super) async fn clear(
     if cleared["result"]["value"] != true {
         return Err("浏览器中的图片资源未能释放".to_string());
     }
-    tokio::time::sleep(Duration::from_millis(1)).await;
     Ok(json!({"cleared":true}))
 }
 
