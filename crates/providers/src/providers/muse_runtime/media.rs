@@ -72,6 +72,9 @@ pub(super) async fn write_upload_chunk(
     offset: u64,
     encoded: &str,
 ) -> Result<Value, String> {
+    if !valid_account_key(account_key) {
+        return Err("宿主账号标识无效".to_string());
+    }
     use base64::Engine as _;
     use std::io::Write;
     if encoded.is_empty() || encoded.len() > 64 * 1024 {
@@ -103,6 +106,9 @@ pub(super) async fn attach_upload(
     account_key: &str,
     upload_id: &str,
 ) -> Result<Value, String> {
+    if !valid_account_key(account_key) {
+        return Err("宿主账号标识无效".to_string());
+    }
     let (port, target_id, path, size, offset, mime) = {
         let mut slot = browser.lock().await;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
@@ -219,6 +225,9 @@ pub(super) async fn clear_uploads(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
 ) -> Result<Value, String> {
+    if !valid_account_key(account_key) {
+        return Err("宿主账号标识无效".to_string());
+    }
     let (target, dirs) = {
         let mut slot = browser.lock().await;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
