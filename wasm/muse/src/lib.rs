@@ -1,8 +1,7 @@
 //! Muse2API WASM provider bootstrap.
 //!
-//! Account import and an explicit, read-only Chromium runtime diagnostic are enabled.
-//! Chat, images and videos stay disabled until isolated BrowserContexts and the
-//! authenticated Muse workflow are implemented and verified.
+//! Account import, explicit session refresh, and a browser-backed text conversation adapter are implemented.
+//! Chat capability stays disabled pending CI and live Muse account acceptance; images and videos remain disabled.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
