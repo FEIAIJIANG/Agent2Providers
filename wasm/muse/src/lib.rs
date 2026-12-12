@@ -169,18 +169,39 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("session.verify") => "session.verify",
                 Some("context.get_cookies") => "context.get_cookies",
                 Some("chat.send") => "chat.send",
+                Some("media.prepare_latest_image") => "media.prepare_latest_image",
+                Some("media.read_chunk") => "media.read_chunk",
+                Some("media.clear") => "media.clear",
                 _ => return Err(Error::unsupported()),
             };
-            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" || operation == "chat.send" {
+            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" || operation == "chat.send" || operation == "media.prepare_latest_image" || operation == "media.read_chunk" || operation == "media.clear" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
-                if operation == "chat.send" {
-                    let message = params["payload"]["message"].as_str()
-                        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024)
-                        .ok_or_else(|| Error::new("聊天消息为空或超过 32 KiB 限制"))?;
-                    json!({"account_key":key,"message":message})
-                } else {
-                    json!({"account_key":key})
+                match operation {
+                    "chat.send" => {
+                        let message = params["payload"]["message"].as_str()
+                            .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024)
+                            .ok_or_else(|| Error::new("聊天消息为空或超过 32 KiB 限制"))?;
+                        json!({"account_key":key,"message":message})
+                    }
+                    "media.read_chunk" => {
+                        let media_id = params["payload"]["media_id"].as_str()
+                            .filter(|value| !value.is_empty() && value.len() <= 128)
+                            .ok_or_else(|| Error::new("媒体句柄无效"))?;
+                        let offset = params["payload"]["offset"].as_u64()
+                            .ok_or_else(|| Error::new("媒体偏移无效"))?;
+                        let length = params["payload"]["length"].as_u64()
+                            .filter(|value| (1..=48*1024).contains(value))
+                            .ok_or_else(|| Error::new("媒体分块长度必须在 1 至 48 KiB 之间"))?;
+                        json!({"account_key":key,"media_id":media_id,"offset":offset,"length":length})
+                    }
+                    "media.clear" => {
+                        let media_id = params["payload"]["media_id"].as_str()
+                            .filter(|value| !value.is_empty() && value.len() <= 128)
+                            .ok_or_else(|| Error::new("媒体句柄无效"))?;
+                        json!({"account_key":key,"media_id":media_id})
+                    }
+                    _ => json!({"account_key":key})
                 }
             } else if operation == "context.set_cookies" {
                 let account_key = params["payload"]["account_key"].as_str()
