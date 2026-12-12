@@ -55,6 +55,7 @@ struct BrowserContext {
     proxy_server: Option<String>,
     target_id: Option<String>,
     media: Option<media::MediaHandle>,
+    uploads: HashMap<String, media::UploadHandle>,
 }
 
 impl BrowserRuntime {
@@ -344,7 +345,7 @@ async fn ensure_context(
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
     runtime.contexts.insert(account_key.to_string(), BrowserContext {
-        id, proxy_server, target_id: None, media: None,
+        id, proxy_server, target_id: None, media: None, uploads: HashMap::new(),
     });
     Ok(json!({"ready":true,"reused":false}))
 }
