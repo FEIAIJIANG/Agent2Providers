@@ -35,7 +35,11 @@ struct BrowserRuntime {
     child: Child,
     profile_dir: PathBuf,
     port: u16,
-    contexts: HashMap<String, String>,
+    contexts: HashMap<String, BrowserContext>,
+}
+struct BrowserContext {
+    id: String,
+    proxy_server: Option<String>,
 }
 
 impl BrowserRuntime {
@@ -183,6 +187,37 @@ fn valid_account_key(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn proxy_server_from_host(
+    proxy: &Value,
+    direct_override: bool,
+    system_proxy_when_unset: bool,
+) -> Result<Option<String>, String> {
+    if direct_override {
+        return Ok(Some("direct://".to_string()));
+    }
+    if system_proxy_when_unset {
+        return Err("当前账号使用系统代理，但宿主尚未提供可绑定的系统代理出口；已拒绝静默直连".to_string());
+    }
+    let fields = proxy.as_object().ok_or_else(|| "宿主未提供有效的账号代理配置；已拒绝直连".to_string())?;
+    let protocol = fields.get("protocol").and_then(Value::as_str)
+        .ok_or_else(|| "宿主代理协议缺失".to_string())?;
+    if !matches!(protocol, "http" | "socks5") {
+        return Err("Muse 浏览器代理目前只支持 HTTP 或 SOCKS5".to_string());
+    }
+    let host = fields.get("host").and_then(Value::as_str)
+        .ok_or_else(|| "宿主代理主机缺失".to_string())?;
+    let host = url::Host::parse(host).map_err(|_| "宿主代理主机无效".to_string())?;
+    let port = fields.get("port").and_then(Value::as_u64)
+        .filter(|port| (1..=65535).contains(port))
+        .ok_or_else(|| "宿主代理端口无效".to_string())?;
+    let username = fields.get("username").and_then(Value::as_str).unwrap_or("");
+    let password = fields.get("password").and_then(Value::as_str).unwrap_or("");
+    if !username.is_empty() || !password.is_empty() {
+        return Err("该代理需要认证；浏览器代理认证处理尚未接入，已拒绝改走直连".to_string());
+    }
+    Ok(Some(format!("{protocol}://{host}:{port}")))
+}
+
 async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, String> {
     let client = reqwest::Client::builder().no_proxy()
         .timeout(Duration::from_secs(4)).build()
@@ -215,16 +250,29 @@ async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, St
     Ok(response["result"].clone())
 }
 
-async fn ensure_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
+async fn ensure_context(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    proxy_server: Option<String>,
+) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let mut slot = browser.lock().await;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
-    if runtime.contexts.contains_key(account_key) { return Ok(json!({"ready":true,"reused":true})); }
-    let result = cdp_command(runtime.port, "Target.createBrowserContext", json!({"disposeOnDetach":false})).await?;
+    if let Some(existing) = runtime.contexts.get(account_key) {
+        if existing.proxy_server == proxy_server {
+            return Ok(json!({"ready":true,"reused":true}));
+        }
+        return Err("该账号的代理配置已变化；请先销毁旧 BrowserContext 再重建".to_string());
+    }
+    let mut params = json!({"disposeOnDetach":false});
+    if let Some(server) = &proxy_server {
+        params["proxyServer"] = json!(server);
+    }
+    let result = cdp_command(runtime.port, "Target.createBrowserContext", params).await?;
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
-    runtime.contexts.insert(account_key.to_string(), id);
+    runtime.contexts.insert(account_key.to_string(), BrowserContext { id, proxy_server });
     Ok(json!({"ready":true,"reused":false}))
 }
 
@@ -267,7 +315,7 @@ async fn set_context_cookies(
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let context_id = runtime.contexts.get(account_key)
-        .ok_or_else(|| "请先为该账号创建独立 BrowserContext".to_string())?.clone();
+        .ok_or_else(|| "请先为该账号创建独立 BrowserContext".to_string())?.id.clone();
     cdp_command(runtime.port, "Storage.setCookies", json!({
         "cookies": cookies,
         "browserContextId": context_id
@@ -279,7 +327,8 @@ async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let mut slot = browser.lock().await;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
-    let Some(id) = runtime.contexts.get(account_key).cloned() else { return Ok(json!({"disposed":false})); };
+    let Some(context) = runtime.contexts.get(account_key) else { return Ok(json!({"disposed":false})); };
+    let id = context.id.clone();
     cdp_command(runtime.port, "Target.disposeBrowserContext", json!({"browserContextId":id})).await?;
     runtime.contexts.remove(account_key);
     Ok(json!({"disposed":true}))
@@ -334,13 +383,24 @@ impl Provider for MuseRuntimeProvider {
                         _ => Err("无效操作".to_string()),
                     }
                 }
-                OP_CONTEXT_ENSURE | OP_CONTEXT_DISPOSE => {
+                OP_CONTEXT_ENSURE => {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
-                    if fields.len() != 1 { return Err("上下文操作只接受宿主账号绑定".to_string()); }
+                    if fields.len() != 4 { return Err("上下文操作只接受宿主账号和代理配置".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
-                    if operation == OP_CONTEXT_ENSURE { ensure_context(&self.browser, key).await }
-                    else { dispose_context(&self.browser, key).await }
+                    let proxy_server = proxy_server_from_host(
+                        &fields["host_proxy"],
+                        fields["host_proxy_direct_override"].as_bool().unwrap_or(false),
+                        fields["host_system_proxy_when_unset"].as_bool().unwrap_or(false),
+                    )?;
+                    ensure_context(&self.browser, key, proxy_server).await
+                }
+                OP_CONTEXT_DISPOSE => {
+                    let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
+                    if fields.len() != 1 { return Err("上下文销毁只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    dispose_context(&self.browser, key).await
                 }
                 OP_CONTEXT_SET_COOKIES => {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
@@ -461,7 +521,7 @@ mod tests {
         let (port, first_id, second_id) = {
             let slot = browser.lock().await;
             let runtime = slot.as_ref().expect("Chromium runtime should remain active");
-            (runtime.port, runtime.contexts["account-a"].clone(), runtime.contexts["account-b"].clone())
+            (runtime.port, runtime.contexts["account-a"].id.clone(), runtime.contexts["account-b"].id.clone())
         };
         let first = cdp_command(port, "Storage.getCookies", json!({"browserContextId":first_id}))
             .await.expect("first account Cookie jar should be readable");
