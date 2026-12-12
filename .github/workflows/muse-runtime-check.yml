@@ -37,6 +37,32 @@ jobs:
           echo "uid=$(id -u)"
           command -v google-chrome || command -v chromium || command -v chromium-browser
           (google-chrome --version || chromium --version || chromium-browser --version)
+          profile="$(mktemp -d)"
+          google-chrome --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+            --disable-background-networking --disable-extensions --disable-sync --disable-component-update \
+            --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
+            "--user-data-dir=$profile" about:blank >"$profile/chrome.log" 2>&1 &
+          chrome_pid=$!
+          for _ in $(seq 1 60); do
+            if [ -s "$profile/DevToolsActivePort" ]; then
+              kill "$chrome_pid" || true
+              wait "$chrome_pid" || true
+              rm -rf "$profile"
+              exit 0
+            fi
+            if ! kill -0 "$chrome_pid" 2>/dev/null; then
+              wait "$chrome_pid" || true
+              cat "$profile/chrome.log"
+              rm -rf "$profile"
+              exit 1
+            fi
+            sleep 0.1
+          done
+          cat "$profile/chrome.log"
+          kill "$chrome_pid" || true
+          wait "$chrome_pid" || true
+          rm -rf "$profile"
+          exit 1
       - name: Test Muse native helper and real Chromium isolation
         env:
           MUSE_REQUIRE_CHROMIUM_TEST: "1"
