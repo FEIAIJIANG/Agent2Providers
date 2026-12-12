@@ -56,7 +56,7 @@ fn executable_names() -> &'static [&'static str] {
     } else if cfg!(target_os = "macos") {
         &["Google Chrome", "Chromium", "chrome", "chromium"]
     } else {
-        &["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"]
+        &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"]
     }
 }
 
@@ -72,8 +72,10 @@ fn is_executable_file(path: &PathBuf) -> bool {
 }
 
 fn find_executable_in(paths: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
-    for directory in paths {
-        for name in names {
+    // Prefer the named browser families in order across PATH; otherwise a generic
+    // Chromium snapshot earlier in PATH can shadow a sandbox-capable Chrome install.
+    for name in names {
+        for directory in paths {
             let candidate = directory.join(name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -388,6 +390,32 @@ mod tests {
         assert!(missing.is_none());
 
         std::fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn executable_search_prefers_secure_named_browser_over_generic_chrome() {
+        let root = std::env::temp_dir().join(format!("muse-runtime-path-order-{}", std::process::id()));
+        let first = root.join("first");
+        let second = root.join("second");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&first).expect("first test directory");
+        std::fs::create_dir_all(&second).expect("second test directory");
+        let generic = first.join("chrome");
+        let stable = second.join("google-chrome");
+        std::fs::write(&generic, b"generic").expect("generic executable marker");
+        std::fs::write(&stable, b"stable").expect("stable executable marker");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&generic, &stable] {
+                let mut permissions = std::fs::metadata(path).expect("test file metadata").permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(path, permissions).expect("test file executable");
+            }
+        }
+        let found = find_executable_in(&[first, second], &["google-chrome", "chrome"]);
+        assert_eq!(found.as_deref(), Some(Path::new(&stable)));
+        std::fs::remove_dir_all(root).expect("test directory cleanup");
     }
 
     #[test]
