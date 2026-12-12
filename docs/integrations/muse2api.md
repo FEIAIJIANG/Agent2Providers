@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI（run 48926203349）。Phase 1 已新增原生 `muse-runtime` Helper：实现 `runtime.check`、受监督的 Chromium 启动/停止入口，并由 Muse WASM 通过授权桥调用；此前基础 Helper 测试与全包编译通过（run 48928508699），当前浏览器生命周期扩展正在跑 CI。BrowserContext、CDP 页面操作、聊天、图片和视频尚未实现。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI（run 48926203349）。Phase 1 已新增原生 `muse-runtime` Helper：实现 `runtime.check`、受监督的 Chromium 启动/停止入口，并由 Muse WASM 通过授权桥调用；此前基础 Helper 测试与全包编译通过（run 48928508699），浏览器生命周期扩展已通过 CI（run 48928806039）。BrowserContext、CDP 页面操作、聊天、图片和视频尚未实现。
 
 工作分支：`feat/muse-native-provider`
 
@@ -124,7 +124,7 @@ Runtime 必须做到：
 
 新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）和 `browser.stop`（停止进程并清理 profile）；Provider shutdown 同样回收运行时。WASM 的 `admin.action` 可经 `native_call` 调用这三项操作。Helper 不接受自定义启动参数，也不回传本机完整路径。
 
-原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展的 CI 正在运行；此前 WASM capability/action 检查通过 run 48928777102。
+原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展测试与全量原生 Provider 包编译通过 run 48928806039；WASM capability/action 检查通过 run 48928777102。
 
 ## 6. 功能迁移矩阵
 
@@ -134,7 +134,7 @@ Runtime 必须做到：
 | Cookie secret 与脱敏 public | Agent2API 加密账号存储 | 已接入接口形态，未运行验收 |
 | 多账号与标签、启停、删除 | Agent2API 通用账号 UI | 可复用，待端到端验证 |
 | Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
-| Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已提交，扩展 CI 验证中 |
+| Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928806039） |
 | 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 待实现 |
 | 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
