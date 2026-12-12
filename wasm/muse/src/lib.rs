@@ -185,12 +185,14 @@ fn check_session(params: &Value) -> Result<Value> {
         Some("logged_out") => "logged_out",
         _ => "indeterminate",
     };
+    let cookie_count = cookies.len();
     let mut next = before.clone();
     next["session_status"] = json!(status);
-    if next != before {
+    let updated = next != before;
+    if updated {
         let saved = sdk::host("account.update", json!({
-            "expect":before,
-            "secret":next,
+            "expect":before.clone(),
+            "secret":next.clone(),
             "public":account::view(&next)
         }))?;
         if saved["updated"] != true {
@@ -199,9 +201,9 @@ fn check_session(params: &Value) -> Result<Value> {
     }
     Ok(json!({
         "status":status,
-        "cookieCount":cookies.len(),
+        "cookieCount":cookie_count,
         "runtime":"available",
-        "updated":next != before
+        "updated":updated
     }))
 }
 
