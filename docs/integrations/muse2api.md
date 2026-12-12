@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按 account_key 创建/复用/销毁 BrowserContext，并新增受限的 `context.set_cookies`：仅向该账号上下文设置 muse.ai 的 Cookie，要求 `hatch_sess`，且响应只返回数量、不回显 Cookie。WASM 已暴露对应管理动作。最新 CI 正在验证这些改动；此前 Chromium 生命周期和 WASM capability 检查已有通过记录。真实浏览器端到端验证、宿主账号自动绑定、代理隔离、页面操作、聊天、图片和视频仍未完成。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按 account_key 创建/复用/销毁 BrowserContext，并新增受限的 `context.set_cookies`：仅向该账号上下文设置 muse.ai 的 Cookie，要求 `hatch_sess`，且响应只返回数量、不回显 Cookie。WASM 已暴露对应管理动作。最新 CI 正在验证这些改动；此前 Chromium 生命周期和 WASM capability 检查已有通过记录。真实浏览器端到端验证、代理隔离、页面操作、聊天、图片和视频仍未完成。宿主账号绑定改动已分别提交到 Agent2API 与 Agent2Providers 集成分支，待宿主 CI/集成验收。
 
 工作分支：`feat/muse-native-provider`
 
@@ -70,7 +70,8 @@ Muse2API 是网页自动化服务，而非普通 HTTP 反代：
 因此，浏览器执行体可以直接作为 Agent2Providers 原生 Provider 包中的 helper-only Provider 实现，Muse WASM 是唯一面向用户的 Muse API Provider。无需新增孤立的、WASM 无法调用的原生进程。
 
 **当前真正的缺口：**
-- 宿主不会自动把 Muse 当前账号的 Cookie、secret 或代理注入 helper；首版由 Muse WASM 在当前账号上下文中传递最小必要 payload。后续可考虑 opaque account/egress handles。
+- 宿主账号绑定正在落地：Agent2API helper bridge 会覆盖并注入宿主本次调用实际选中的账号 ID，原生 helper 不再接受 WASM 自报的 account_key。该改动尚待 Agent2API 编译/测试和跨仓端到端验收。
+- Cookie 仍由 Muse WASM 从当前账号 secret 中取出并传给受限 helper；代理出口尚未注入，仍需宿主可信 egress handle 或受控代理配置。
 - helper 必须自己实现 Chromium 发现/启动、BrowserContext 生命周期、CDP 会话和资源清理。
 - 大媒体需要宿主资源句柄/分块读取，不能塞进 256 KiB JSON。
 - 视频需要 Provider 级持久化异步任务契约；现有周期任务和 MonkeyCode managed task 不能替代。
@@ -122,7 +123,7 @@ Runtime 必须做到：
 
 账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号、在线验证和 Cookie 自动轮换仍未实现。
 
-新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）、`browser.stop`、`context.ensure` / `context.dispose`（按 account_key 管理 BrowserContext），以及 `context.set_cookies`（只接受 Cookie map，强制 `hatch_sess`，将 Cookie 设置到对应 BrowserContext 的 `https://muse.ai/` URL scope）。Cookie 值不会出现在返回值中。WASM 的 `admin.action` 可经 `native_call` 调用这些操作。Helper 不接受自定义启动参数，也不回传本机完整路径。当前 account_key 仍由调用方提供，尚未与宿主真实账号记录自动绑定；也没有接入代理配置或完成真实 Chromium + Muse 登录验收。
+新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）、`browser.stop`、`context.ensure` / `context.dispose`（按宿主账号绑定管理 BrowserContext），以及 `context.set_cookies`（只接受 Cookie map，强制 `hatch_sess`，将 Cookie 设置到对应 BrowserContext 的 `https://muse.ai/` URL scope）。Cookie 值不会出现在返回值中。WASM 的 `admin.action` 可经 `native_call` 调用这些操作。Helper 不接受自定义启动参数，也不回传本机完整路径。Agent2API 集成分支现已增加宿主侧账号注入：对 context 操作移除插件传入的 account_key，改用宿主调用上下文的 account ID；Agent2Providers helper 只接受 host_account_id。此改动尚待宿主编译/测试和真实 Chromium + Muse 登录验收。代理配置仍未接入。
 
 原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展测试与全量原生 Provider 包编译通过 run 48928806039；WASM capability/action 检查通过 run 48928777102。
 
@@ -135,8 +136,8 @@ Runtime 必须做到：
 | 多账号与标签、启停、删除 | Agent2API 通用账号 UI | 可复用，待端到端验证 |
 | Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
 | Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928806039） |
-| 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 已实现代码；真实浏览器隔离验收待完成 |
-| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 已实现代码；端到端待验收，尚未自动绑定宿主账号 |
+| 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 已实现宿主账号绑定代码；跨仓 CI 与真实浏览器隔离验收待完成 |
+| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 已实现代码；宿主账号 ID 由宿主注入，端到端待验收 |
 | 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
@@ -157,7 +158,7 @@ Runtime 必须做到：
 - `wasm/muse` 账号导入已有单元测试与 wasm32 编译通过记录。
 - 复用 Agent2API 已有 `native.helpers.v1`，原生 `muse-runtime` Helper 已接入发现/授权/调用。
 - 已实现 Chromium PATH 探测、受监督启动/停止、loopback CDP 命令通道、BrowserContext 生命周期和受限 Cookie 注入；下一步把 account_key 绑定到宿主账号记录，接入每账号代理与 fail-closed 路由，并用真实 Chromium 验证上下文和 Cookie 不串号。
-- 完成多账号隔离、代理失败关闭、取消和崩溃清理测试后，才启用真实 Muse Session 探测。
+- 宿主侧账号绑定已提交；完成宿主 CI、真实 Chromium 双账号上下文隔离测试、代理失败关闭、取消和崩溃清理测试后，才启用真实 Muse Session 探测。
 
 ### Phase 2 — 最小文本聊天
 - 固定 Muse 网页操作协议和取消语义。
