@@ -1,7 +1,7 @@
 //! Muse2API WASM provider bootstrap.
 //!
-//! Account import, explicit session refresh, and a browser-backed image generation path are implemented.
-//! Images use host-managed resource handles; real Muse account acceptance is still pending. Chat and video remain disabled.
+//! Account import, explicit session refresh, and browser-backed image generation with host-persisted media assets are implemented.
+//! Real Muse account acceptance is still pending. Chat and video remain disabled.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
