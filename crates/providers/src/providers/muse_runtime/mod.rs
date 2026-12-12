@@ -3,13 +3,16 @@
 //! 该 Provider 不提供模型或账号能力，只向已授权的 Muse WASM Provider
 //! 暴露严格受限的本机 Chromium Runtime 操作。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::{PluginCtx, Provider, ProviderMeta, SendFuture};
+use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -19,6 +22,8 @@ const CALLER_ID: &str = "muse";
 const OP_RUNTIME_CHECK: &str = "runtime.check";
 const OP_BROWSER_START: &str = "browser.start";
 const OP_BROWSER_STOP: &str = "browser.stop";
+const OP_CONTEXT_ENSURE: &str = "context.ensure";
+const OP_CONTEXT_DISPOSE: &str = "context.dispose";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -30,6 +35,7 @@ struct BrowserRuntime {
     child: Child,
     profile_dir: PathBuf,
     port: u16,
+    contexts: HashMap<String, String>,
 }
 
 impl BrowserRuntime {
@@ -150,7 +156,7 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
             if let Some(port) = contents.lines().next().and_then(|line| line.parse::<u16>().ok())
                 .filter(|port| *port > 0)
             {
-                *slot = Some(BrowserRuntime { child, profile_dir, port });
+                *slot = Some(BrowserRuntime { child, profile_dir, port, contexts: HashMap::new() });
                 return Ok(json!({ "running": true, "reused": false }));
             }
         }
@@ -167,6 +173,67 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+
+fn valid_account_key(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, String> {
+    let client = reqwest::Client::builder().no_proxy()
+        .timeout(Duration::from_secs(4)).build()
+        .map_err(|_| "无法创建本机 CDP 客户端".to_string())?;
+    let version: Value = client.get(format!("http://127.0.0.1:{port}/json/version"))
+        .send().await.map_err(|_| "无法连接本机 Chromium DevTools".to_string())?
+        .error_for_status().map_err(|_| "Chromium DevTools 返回错误状态".to_string())?
+        .json().await.map_err(|_| "无法解析 Chromium DevTools 信息".to_string())?;
+    let endpoint = version["webSocketDebuggerUrl"].as_str()
+        .ok_or_else(|| "Chromium 未提供浏览器级 CDP WebSocket".to_string())?;
+    if !endpoint.starts_with(&format!("ws://127.0.0.1:{port}/")) {
+        return Err("拒绝连接非本机 Chromium DevTools 地址".to_string());
+    }
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
+        .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
+        .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
+    socket.send(Message::Text(json!({"id":1,"method":method,"params":params}).to_string().into()))
+        .await.map_err(|_| "发送 CDP 命令失败".to_string())?;
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(1) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待 CDP 响应超时".to_string())??;
+    let _ = socket.close(None).await;
+    if !response["error"].is_null() { return Err("Chromium 拒绝了 CDP 命令".to_string()); }
+    Ok(response["result"].clone())
+}
+
+async fn ensure_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+    if runtime.contexts.contains_key(account_key) { return Ok(json!({"ready":true,"reused":true})); }
+    let result = cdp_command(runtime.port, "Target.createBrowserContext", json!({"disposeOnDetach":true})).await?;
+    let id = result["browserContextId"].as_str()
+        .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
+    runtime.contexts.insert(account_key.to_string(), id);
+    Ok(json!({"ready":true,"reused":false}))
+}
+
+async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    let Some(id) = runtime.contexts.get(account_key).cloned() else { return Ok(json!({"disposed":false})); };
+    cdp_command(runtime.port, "Target.disposeBrowserContext", json!({"browserContextId":id})).await?;
+    runtime.contexts.remove(account_key);
+    Ok(json!({"disposed":true}))
 }
 
 async fn stop_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Value {
@@ -187,7 +254,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE],
         })]
     }
 
@@ -206,13 +273,26 @@ impl Provider for MuseRuntimeProvider {
             if helper != HELPER_ID {
                 return Err("未知的 Muse Runtime Helper".to_string());
             }
-            if !payload.is_object() || payload.as_object().is_some_and(|fields| !fields.is_empty()) {
-                return Err("该 Muse Runtime 操作不接受参数".to_string());
-            }
             match operation {
-                OP_RUNTIME_CHECK => Ok(runtime_report()),
-                OP_BROWSER_START => start_browser(&self.browser).await,
-                OP_BROWSER_STOP => Ok(stop_browser(&self.browser).await),
+                OP_RUNTIME_CHECK | OP_BROWSER_START | OP_BROWSER_STOP => {
+                    if !payload.is_object() || payload.as_object().is_some_and(|fields| !fields.is_empty()) {
+                        return Err("该 Muse Runtime 操作不接受参数".to_string());
+                    }
+                    match operation {
+                        OP_RUNTIME_CHECK => Ok(runtime_report()),
+                        OP_BROWSER_START => start_browser(&self.browser).await,
+                        OP_BROWSER_STOP => Ok(stop_browser(&self.browser).await),
+                        _ => Err("无效操作".to_string()),
+                    }
+                }
+                OP_CONTEXT_ENSURE | OP_CONTEXT_DISPOSE => {
+                    let fields = payload.as_object().ok_or_else(|| "缺少账号标识参数".to_string())?;
+                    if fields.len() != 1 { return Err("上下文操作只接受 account_key 参数".to_string()); }
+                    let key = fields.get("account_key").and_then(Value::as_str)
+                        .ok_or_else(|| "账号标识参数无效".to_string())?;
+                    if operation == OP_CONTEXT_ENSURE { ensure_context(&self.browser, key).await }
+                    else { dispose_context(&self.browser, key).await }
+                }
                 _ => Err(format!("不支持的 Muse Runtime 操作：{operation}")),
             }
         })
