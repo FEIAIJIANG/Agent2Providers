@@ -690,10 +690,12 @@ mod tests {
         start_browser(&browser).await.expect("real Chromium should start");
         ensure_context(&browser, "account-a", Some("direct://".to_string())).await.expect("first BrowserContext should be created");
         ensure_context(&browser, "account-b", Some("direct://".to_string())).await.expect("second BrowserContext should be created");
-        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a"}), None)
-            .await.expect("first account Cookie should be applied");
+        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a","stale_cookie":"remove-me"}), None)
+            .await.expect("first account initial Cookies should be applied");
         set_context_cookies(&browser, "account-b", &json!({"hatch_sess":"session-b"}), None)
             .await.expect("second account Cookie should be applied");
+        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a-updated"}), None)
+            .await.expect("first account Cookie refresh should clear stale entries");
 
         let (port, first_id, second_id) = {
             let slot = browser.lock().await;
@@ -727,7 +729,9 @@ mod tests {
             .is_some_and(|domain| domain.ends_with("muse.ai"))
             && second_cookie.and_then(|item| item["domain"].as_str())
                 .is_some_and(|domain| domain.ends_with("muse.ai"));
-        let isolated = first_value == "session-a" && second_value == "session-b" && domain_scoped;
+        let stale_removed = first["cookies"].as_array().is_some_and(|items|
+            !items.iter().any(|item| item["name"] == "stale_cookie"));
+        let isolated = first_value == "session-a-updated" && second_value == "session-b" && domain_scoped && stale_removed;
 
         let _ = dispose_context(&browser, "account-a").await;
         let _ = dispose_context(&browser, "account-b").await;
