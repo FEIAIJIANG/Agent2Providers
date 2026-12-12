@@ -398,6 +398,11 @@ async fn set_context_cookies(
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let context_id = runtime.contexts.get(account_key)
         .ok_or_else(|| "请先为该账号创建独立 BrowserContext".to_string())?.id.clone();
+    // Clear only this BrowserContext; never use Network.clearBrowserCookies,
+    // which would clear every account's cookies in the shared Chromium process.
+    cdp_command(runtime.port, "Storage.clearCookies", json!({
+        "browserContextId": context_id
+    })).await?;
     cdp_command(runtime.port, "Storage.setCookies", json!({
         "cookies": cookies,
         "browserContextId": context_id
