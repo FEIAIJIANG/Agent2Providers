@@ -1,0 +1,281 @@
+//! Durable Muse video task submission and background execution.
+
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+
+const TASKS_HELPER: &str = "agent2api.media-tasks.v1";
+const ASSETS_HELPER: &str = "agent2api.media-assets.v1";
+const BROWSER_HELPER: &str = "muse.browser.v1";
+const ACCOUNT_KEY: &str = "host-bound-account";
+const CHUNK_BYTES: u64 = 48 * 1024;
+const MAX_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_request(prompt: &str, duration: u64, aspect: &str) -> Result<()> {
+    if prompt.trim().is_empty() || prompt.len() > 32 * 1024 - 256 {
+        return Err(Error::http(400, "视频提示词为空或超过 32 KiB 限制"));
+    }
+    if !(1..=60).contains(&duration) {
+        return Err(Error::http(400, "视频时长必须在 1 至 60 秒之间"));
+    }
+    if !matches!(aspect, "16:9" | "9:16" | "1:1" | "4:3" | "3:4") {
+        return Err(Error::http(400, "视频宽高比不受支持"));
+    }
+    Ok(())
+}
+
+fn account_record() -> Result<Value> {
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
+        return Err(Error::http(409, "Muse 账号已停用或归属发生变化"));
+    }
+    let cookies = record["secret"]["cookies"].as_object()
+        .ok_or_else(|| Error::http(400, "Muse 账号缺少 Cookie 数据"))?;
+    if cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(Error::http(400, "Muse 账号缺少 hatch_sess"));
+    }
+    Ok(record)
+}
+
+/// Queue a task and return immediately; the host's account-scoped maintenance worker executes it.
+pub fn create(params: &Value) -> Result<Value> {
+    let prompt = params["payload"]["prompt"].as_str().unwrap_or("");
+    let duration = params["payload"]["duration_seconds"].as_u64().unwrap_or(8);
+    let aspect = params["payload"]["aspect_ratio"].as_str().unwrap_or("16:9");
+    validate_request(prompt, duration, aspect)?;
+    let _lock = sdk::AccountLock::acquire()?;
+    let _record = account_record()?;
+    let idempotency_key = params["payload"]["idempotency_key"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 256);
+    let mut payload = json!({
+        "media_kind":"video",
+        "request":{
+            "prompt":prompt.trim(),
+            "duration_seconds":duration,
+            "aspect_ratio":aspect
+        }
+    });
+    if let Some(key) = idempotency_key {
+        payload["idempotency_key"] = json!(key);
+    }
+    let task = sdk::native_call(TASKS_HELPER, "task.create", payload)?;
+    Ok(json!({
+        "task_id":task["task_id"],
+        "status":task["status"],
+        "created_at":task["created_at"],
+        "message":"视频任务已进入队列；后台工作器将按账号隔离执行"
+    }))
+}
+
+fn get_task(task_id: &str) -> Result<Value> {
+    sdk::native_call(TASKS_HELPER, "task.get", json!({"task_id":task_id}))
+}
+
+fn advance(task: &Value, status: &str, error_code: Option<&str>, error_message: Option<&str>) -> Result<Value> {
+    let mut payload = json!({
+        "task_id":task["task_id"],
+        "revision":task["revision"],
+        "status":status
+    });
+    if let Some(code) = error_code { payload["error_code"] = json!(code); }
+    if let Some(message) = error_message { payload["error_message"] = json!(message); }
+    sdk::native_call(TASKS_HELPER, "task.advance", payload)
+}
+
+fn clear_video(media_id: &str) {
+    let _ = sdk::native_call(BROWSER_HELPER, "media.clear", json!({
+        "account_key":ACCOUNT_KEY,
+        "media_id":media_id
+    }));
+}
+
+fn canceled(task_id: &str) -> Result<bool> {
+    let task = get_task(task_id)?;
+    if task["cancel_requested"] != true { return Ok(false); }
+    if !matches!(task["status"].as_str(), Some("cancel_pending")) { return Ok(false); }
+    let _ = advance(&task, "canceled", None, None)?;
+    Ok(true)
+}
+
+fn browser_session() -> Result<()> {
+    let record = account_record()?;
+    let cookies = &record["secret"]["cookies"];
+    let expires = record["secret"]["cookies_exp"].as_object().cloned().unwrap_or_default();
+    let runtime = sdk::native_call(BROWSER_HELPER, "runtime.check", json!({}))?;
+    if runtime["available"] != true {
+        return Err(Error::http(503, "未找到可用的 Chromium/Chrome Runtime"));
+    }
+    sdk::native_call(BROWSER_HELPER, "browser.start", json!({}))?;
+    sdk::native_call(BROWSER_HELPER, "context.ensure", json!({"account_key":ACCOUNT_KEY}))?;
+    sdk::native_call(BROWSER_HELPER, "context.set_cookies", json!({
+        "account_key":ACCOUNT_KEY,
+        "cookies":cookies,
+        "cookies_exp":expires
+    }))?;
+    let verified = sdk::native_call(BROWSER_HELPER, "session.verify", json!({"account_key":ACCOUNT_KEY}))?;
+    match verified["status"].as_str() {
+        Some("authenticated") => Ok(()),
+        Some("logged_out") => Err(Error::http(401, "Muse Cookie 已失效，请重新导入登录凭据")),
+        _ => Err(Error::http(503, "Muse 登录状态暂时无法确认；未发送视频生成请求")),
+    }
+}
+
+fn upload_video(task_id: &str, media: &Value) -> Result<String> {
+    let media_id = media["media_id"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Error::http(502, "Muse 未返回有效视频句柄"))?;
+    let mime = media["mime"].as_str().unwrap_or("");
+    let size = media["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_VIDEO_BYTES)
+        .ok_or_else(|| Error::http(413, "视频超过 64 MiB 的宿主持久化上传上限"))?;
+    if !matches!(mime, "video/mp4" | "video/webm" | "video/quicktime") {
+        return Err(Error::http(502, "Muse 返回了不支持的视频格式"));
+    }
+    let begun = sdk::native_call(ASSETS_HELPER, "media.asset.begin", json!({
+        "task_id":task_id,
+        "kind":"video",
+        "mime":mime
+    }))?;
+    let resource_id = begun["resource_id"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Error::http(502, "宿主未返回视频资源 ID"))?
+        .to_string();
+    let mut offset = 0u64;
+    while offset < size {
+        if canceled(task_id)? {
+            let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
+            clear_video(media_id);
+            return Err(Error::http(409, "视频任务已取消；已丢弃未完成的输出"));
+        }
+        let length = CHUNK_BYTES.min(size - offset);
+        let chunk = sdk::native_call(BROWSER_HELPER, "media.read_chunk", json!({
+            "account_key":ACCOUNT_KEY,
+            "media_id":media_id,
+            "offset":offset,
+            "length":length
+        }))?;
+        let data = chunk["data"].as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 64 * 1024)
+            .ok_or_else(|| Error::http(502, "Muse 视频分片无效"))?;
+        let appended = sdk::native_call(ASSETS_HELPER, "media.asset.append", json!({
+            "resource_id":resource_id,
+            "offset":offset,
+            "data":data
+        }))?;
+        let next = appended["next_offset"].as_u64()
+            .filter(|next| *next > offset && *next <= size)
+            .ok_or_else(|| Error::http(502, "宿主视频上传偏移异常"))?;
+        offset = next;
+    }
+    if canceled(task_id)? {
+        let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
+        clear_video(media_id);
+        return Err(Error::http(409, "视频任务已取消；已丢弃输出文件"));
+    }
+    let sealed = sdk::native_call(ASSETS_HELPER, "media.asset.seal", json!({"resource_id":resource_id}))?;
+    clear_video(media_id);
+    if sealed["state"] != "sealed" || sealed["task_id"].as_str() != Some(task_id) {
+        return Err(Error::http(502, "宿主视频资源封存或任务归属验证失败"));
+    }
+    Ok(resource_id)
+}
+
+fn process_task(task: &Value) -> Result<bool> {
+    let task_id = task["task_id"].as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::http(502, "视频任务缺少宿主任务 ID"))?;
+    if task["status"] == "cancel_pending" {
+        if task["poll_attempts"].as_u64().unwrap_or(0) == 0 {
+            let _ = advance(task, "canceled", None, None)?;
+            return Ok(true);
+        }
+        let _ = advance(task, "failed", Some("cancel_unconfirmed"),
+            Some("任务已在执行期间请求取消，但浏览器操作无法中断；未重发生成请求"))?;
+        return Ok(false);
+    }
+    if task["status"] == "processing" {
+        let _ = advance(task, "failed", Some("worker_interrupted"),
+            Some("视频任务执行期间工作器中断；为避免重复扣费，没有重新提交 Muse 生成请求"))?;
+        return Ok(false);
+    }
+    if task["status"] != "queued" { return Ok(true); }
+    let request = &task["request"];
+    let prompt = request["prompt"].as_str().unwrap_or("");
+    let duration = request["duration_seconds"].as_u64().unwrap_or(0);
+    let aspect = request["aspect_ratio"].as_str().unwrap_or("");
+    validate_request(prompt, duration, aspect)?;
+    if task["cancel_requested"] == true {
+        let _ = advance(task, "canceled", None, None)?;
+        return Ok(true);
+    }
+    let mut current = advance(task, "processing", None, None)?;
+    if canceled(task_id)? { return Ok(true); }
+    let generated = (|| -> Result<Value> {
+        browser_session()?;
+        sdk::native_call(BROWSER_HELPER, "media.generate_video", json!({
+            "account_key":ACCOUNT_KEY,
+            "prompt":prompt,
+            "duration_seconds":duration,
+            "aspect_ratio":aspect
+        }))
+    })();
+    let media = match generated {
+        Ok(value) => value,
+        Err(error) => {
+            if let Ok(latest) = get_task(task_id) {
+                if latest["status"] == "cancel_pending" {
+                    let _ = advance(&latest, "canceled", None, None);
+                    return Ok(true);
+                }
+                let _ = advance(&latest, "failed", Some("video_generation_failed"), Some(&error.to_string()));
+            }
+            return Err(error);
+        }
+    };
+    let latest = get_task(task_id)?;
+    if latest["cancel_requested"] == true {
+        if latest["status"] == "cancel_pending" { let _ = advance(&latest, "canceled", None, None)?; }
+        if let Some(id) = media["media_id"].as_str() { clear_video(id); }
+        return Ok(true);
+    }
+    current = get_task(task_id)?;
+    let _resource_id = match upload_video(task_id, &media) {
+        Ok(resource_id) => resource_id,
+        Err(error) => {
+            if let Ok(latest) = get_task(task_id) {
+                if latest["status"] == "processing" || latest["status"] == "cancel_pending" {
+                    let status = if latest["status"] == "cancel_pending" { "canceled" } else { "failed" };
+                    let code = if status == "canceled" { None } else { Some("video_persist_failed") };
+                    let message = if status == "canceled" { None } else { Some(error.to_string()) };
+                    let _ = advance(&latest, status, code, message);
+                }
+            }
+            return Err(error);
+        }
+    };
+    // media.asset.seal atomically seals the file and completes the associated task.
+    current = get_task(task_id)?;
+    if current["status"] != "completed" {
+        if current["status"] == "cancel_pending" {
+            let _ = advance(&current, "canceled", None, None)?;
+            return Ok(true);
+        }
+        return Err(Error::http(502, "视频任务封存后没有进入 completed 状态"));
+    }
+    Ok(true)
+}
+
+/// Called by the account-scoped scheduled worker; it never replays a processing task after restart.
+pub fn run_worker() -> Result<Value> {
+    let _lock = sdk::AccountLock::acquire()?;
+    let _record = account_record()?;
+    let response = sdk::native_call(TASKS_HELPER, "task.list_recoverable", json!({"limit":50}))?;
+    let items = response["data"].as_array().cloned().unwrap_or_default();
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+    for task in items.iter().filter(|task| task["media_kind"] == "video") {
+        match process_task(task) {
+            Ok(true) => processed += 1,
+            Ok(false) => failed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    Ok(json!({"processed":processed,"failed":failed,"checked":items.len()}))
+}
