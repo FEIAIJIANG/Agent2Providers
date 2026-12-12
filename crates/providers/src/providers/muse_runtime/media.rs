@@ -182,7 +182,7 @@ pub(super) async fn attach_upload(
         })()"#,
         "returnByValue":false
     })).await?;
-    let object_id = input["result"]["result"]["objectId"].as_str()
+    let object_id = input["result"]["objectId"].as_str()
         .ok_or_else(|| "Muse 页面找不到参考素材上传控件".to_string())?;
     cdp_command_for_target(port, &target_id, "DOM.setFileInputFiles", json!({
         "files":[path.to_string_lossy()],
