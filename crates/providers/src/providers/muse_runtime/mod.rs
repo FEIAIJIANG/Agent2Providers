@@ -511,8 +511,8 @@ mod tests {
 
         let browser = Mutex::new(None);
         start_browser(&browser).await.expect("real Chromium should start");
-        ensure_context(&browser, "account-a").await.expect("first BrowserContext should be created");
-        ensure_context(&browser, "account-b").await.expect("second BrowserContext should be created");
+        ensure_context(&browser, "account-a", Some("direct://".to_string())).await.expect("first BrowserContext should be created");
+        ensure_context(&browser, "account-b", Some("direct://".to_string())).await.expect("second BrowserContext should be created");
         set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a"}))
             .await.expect("first account Cookie should be applied");
         set_context_cookies(&browser, "account-b", &json!({"hatch_sess":"session-b"}))
@@ -540,6 +540,69 @@ mod tests {
         let _ = stop_browser(&browser).await;
 
         assert!(isolated, "Chromium BrowserContexts must not share Muse session Cookies");
+    }
+
+    #[test]
+    fn host_proxy_policy_fails_closed_for_unsupported_auth_and_system_proxy() {
+        assert_eq!(
+            proxy_server_from_host(&Value::Null, true, false).expect("explicit direct"),
+            Some("direct://".to_string())
+        );
+        let proxy = json!({"protocol":"http","host":"127.0.0.1","port":3128,"username":"","password":""});
+        assert_eq!(
+            proxy_server_from_host(&proxy, false, false).expect("unauthenticated proxy"),
+            Some("http://127.0.0.1:3128".to_string())
+        );
+        let authenticated = json!({"protocol":"http","host":"127.0.0.1","port":3128,"username":"user","password":"pass"});
+        assert!(proxy_server_from_host(&authenticated, false, false).is_err());
+        assert!(proxy_server_from_host(&Value::Null, false, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn real_chromium_routes_context_through_its_host_selected_proxy() {
+        if find_chromium().is_none() {
+            assert!(std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
+                "CI requested a real Chromium proxy test but no supported browser executable was found");
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
+            .expect("local test proxy should bind");
+        let proxy_port = listener.local_addr().expect("proxy address").port();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut bytes = vec![0_u8; 8192];
+                let size = tokio::io::AsyncReadExt::read(&mut socket, &mut bytes).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&bytes[..size]).to_string();
+                let _ = request_tx.send(request);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                ).await;
+            }
+        });
+
+        let browser = Mutex::new(None);
+        start_browser(&browser).await.expect("real Chromium should start");
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        ensure_context(&browser, "proxy-account", Some(proxy))
+            .await.expect("proxy-bound BrowserContext should be created");
+        let context_id = {
+            let slot = browser.lock().await;
+            slot.as_ref().expect("Chromium runtime").contexts["proxy-account"].id.clone()
+        };
+        cdp_command(browser.lock().await.as_ref().expect("Chromium runtime").port,
+            "Target.createTarget",
+            json!({"url":"http://muse-proxy-test.invalid/","browserContextId":context_id}))
+            .await.expect("page should be created inside proxy-bound context");
+        let request = tokio::time::timeout(Duration::from_secs(8), request_rx)
+            .await.expect("Chrome should reach the selected proxy")
+            .expect("proxy should receive a request");
+        let _ = dispose_context(&browser, "proxy-account").await;
+        let _ = stop_browser(&browser).await;
+        assert!(request.starts_with("GET http://muse-proxy-test.invalid/"),
+            "browser traffic must use the account-selected proxy, got: {request}");
     }
 
     #[test]
