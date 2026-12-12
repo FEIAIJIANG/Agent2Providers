@@ -251,7 +251,7 @@ fn process_task(task: &Value) -> Result<bool> {
                     let _ = advance(&latest, "canceled", None, None);
                     return Ok(true);
                 }
-                let _ = advance(&latest, "failed", Some("video_generation_failed"), Some(&error.to_string()));
+                let _ = advance(&latest, "failed", Some("video_generation_failed"), Some(error.message.as_str()));
             }
             return Err(error);
         }
