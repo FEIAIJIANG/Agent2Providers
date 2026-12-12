@@ -333,18 +333,18 @@ impl Provider for MuseRuntimeProvider {
                     }
                 }
                 OP_CONTEXT_ENSURE | OP_CONTEXT_DISPOSE => {
-                    let fields = payload.as_object().ok_or_else(|| "缺少账号标识参数".to_string())?;
-                    if fields.len() != 1 { return Err("上下文操作只接受 account_key 参数".to_string()); }
-                    let key = fields.get("account_key").and_then(Value::as_str)
-                        .ok_or_else(|| "账号标识参数无效".to_string())?;
+                    let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
+                    if fields.len() != 1 { return Err("上下文操作只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     if operation == OP_CONTEXT_ENSURE { ensure_context(&self.browser, key).await }
                     else { dispose_context(&self.browser, key).await }
                 }
                 OP_CONTEXT_SET_COOKIES => {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
-                    if fields.len() != 2 { return Err("Cookie 操作只接受 account_key 和 cookies".to_string()); }
-                    let key = fields.get("account_key").and_then(Value::as_str)
-                        .ok_or_else(|| "账号标识参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("Cookie 操作只接受宿主账号绑定和 cookies".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let cookies = fields.get("cookies").ok_or_else(|| "缺少 Cookie".to_string())?;
                     set_context_cookies(&self.browser, key, cookies).await
                 }
