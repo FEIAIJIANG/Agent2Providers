@@ -551,13 +551,17 @@ mod tests {
             .await.expect("first account Cookie jar should be readable");
         let second = cdp_command(port, "Storage.getCookies", json!({"browserContextId":second_id}))
             .await.expect("second account Cookie jar should be readable");
-        let first_value = first["cookies"].as_array().and_then(|items|
-            items.iter().find(|item| item["name"] == "hatch_sess"))
-            .and_then(|item| item["value"].as_str()).unwrap_or("");
-        let second_value = second["cookies"].as_array().and_then(|items|
-            items.iter().find(|item| item["name"] == "hatch_sess"))
-            .and_then(|item| item["value"].as_str()).unwrap_or("");
-        let isolated = first_value == "session-a" && second_value == "session-b";
+        let first_cookie = first["cookies"].as_array().and_then(|items|
+            items.iter().find(|item| item["name"] == "hatch_sess"));
+        let second_cookie = second["cookies"].as_array().and_then(|items|
+            items.iter().find(|item| item["name"] == "hatch_sess"));
+        let first_value = first_cookie.and_then(|item| item["value"].as_str()).unwrap_or("");
+        let second_value = second_cookie.and_then(|item| item["value"].as_str()).unwrap_or("");
+        let domain_scoped = first_cookie.and_then(|item| item["domain"].as_str())
+            .is_some_and(|domain| domain.ends_with("muse.ai"))
+            && second_cookie.and_then(|item| item["domain"].as_str())
+                .is_some_and(|domain| domain.ends_with("muse.ai"));
+        let isolated = first_value == "session-a" && second_value == "session-b" && domain_scoped;
 
         let _ = dispose_context(&browser, "account-a").await;
         let _ = dispose_context(&browser, "account-b").await;
