@@ -370,10 +370,18 @@ fn generate_image_prompt(prompt: &str, references: &[Value]) -> Result<Value> {
         _ => return Err(Error::http(503, "Muse 登录状态暂时无法确认；未发送图片生成请求")),
     }
     upload_reference_images(ACCOUNT_KEY, references)?;
-    let generated = sdk::native_call("muse.browser.v1", "media.generate_image", json!({
+    let generated = match sdk::native_call("muse.browser.v1", "media.generate_image", json!({
         "account_key":ACCOUNT_KEY,
         "prompt":prompt
-    }))?;
+    })) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = sdk::native_call("muse.browser.v1", "media.clear_uploads", json!({
+                "account_key":ACCOUNT_KEY
+            }));
+            return Err(error);
+        }
+    };
     let image = materialize_image_resource(ACCOUNT_KEY, &generated)?;
     Ok(sdk::images::response(vec![image], json!({})))
 }
@@ -544,8 +552,9 @@ mod tests {
         let meta = metadata();
         let image_caps = handle("images.capabilities", Value::Null).expect("image capability response");
         assert_eq!(image_caps["generation"], true);
-        assert_eq!(image_caps["editing"], false);
+        assert_eq!(image_caps["editing"], true);
         assert_eq!(meta["default_models"][0]["kind"], "image");
+        assert_eq!(meta["default_models"][0]["supports_image_editing"], true);
         assert_eq!(meta["capabilities"]["chat"], false);
     }
 
