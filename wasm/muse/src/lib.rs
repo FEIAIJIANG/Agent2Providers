@@ -20,7 +20,7 @@ fn metadata() -> Value {
         "capabilities": {
             "chat": false,
             "stateful": false,
-            "refresh": false,
+            "refresh": true,
             "model_refresh": false,
             "usage": false,
             "checkin": false,
@@ -152,6 +152,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         // Explicit refresh entry point. The host-bound account context supplies
         // the trusted account identity to every native helper operation.
         "token.refresh" => refresh_session(&params),
+        // No reliable expiry is available for manually imported Muse Cookies.
+        // Do not trigger speculative background refreshes; expose the explicit
+        // refresh action through the host's account refresh affordance instead.
+        "token.expiring" => Ok(json!(false)),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" => {
             let operation = match params["action"].as_str() {
@@ -225,8 +229,10 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_remain_disabled_until_runtime_is_verified() {
+    fn only_explicit_account_refresh_is_advertised_until_chat_is_verified() {
         let meta = metadata();
+        assert_eq!(meta["capabilities"]["refresh"], true);
+        assert_eq!(meta["capabilities"]["refresh_uses_account"], true);
         assert_eq!(meta["capabilities"]["chat"], false);
         assert_eq!(meta["capabilities"]["stateful"], false);
     }
