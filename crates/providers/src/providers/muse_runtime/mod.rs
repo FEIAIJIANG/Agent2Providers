@@ -144,6 +144,7 @@ async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
         "context_count":runtime.contexts.len(),
         "account_context":context.is_some(),
         "account_proxy_configured":context.and_then(|item| item.proxy_server.as_ref()).is_some(),
+        "proxy_mode":match context { None => "not_configured", Some(item) if item.proxy_server.is_some() => "proxy", Some(_) => "direct" },
         "pending_uploads":context.map(|item| item.uploads.len()).unwrap_or(0),
         "media_active":context.and_then(|item| item.media.as_ref()).is_some()
     })
