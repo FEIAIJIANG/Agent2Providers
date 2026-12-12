@@ -46,9 +46,11 @@ jobs:
           chrome_pid=$!
           for _ in $(seq 1 60); do
             if [ -s "$profile/DevToolsActivePort" ]; then
+              pkill -f -- "--user-data-dir=$profile" || true
               kill "$chrome_pid" || true
               wait "$chrome_pid" || true
-              rm -rf "$profile"
+              sleep 0.2
+              rm -rf "$profile" || true
               exit 0
             fi
             if ! kill -0 "$chrome_pid" 2>/dev/null; then
@@ -60,9 +62,11 @@ jobs:
             sleep 0.1
           done
           cat "$profile/chrome.log"
+          pkill -f -- "--user-data-dir=$profile" || true
           kill "$chrome_pid" || true
           wait "$chrome_pid" || true
-          rm -rf "$profile"
+          sleep 0.2
+          rm -rf "$profile" || true
           exit 1
       - name: Test Muse native helper and real Chromium isolation
         env:
