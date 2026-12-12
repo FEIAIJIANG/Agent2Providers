@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；尚未接通 Chromium、聊天、图片或视频，也未构建验收。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI。Chromium、聊天、图片和视频尚未实现。
 
 工作分支：`feat/muse-native-provider`
 
