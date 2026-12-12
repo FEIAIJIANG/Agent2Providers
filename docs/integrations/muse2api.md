@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：已实现 WASM Cookie 导入、受控 Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回。新增 `tasks.v1` 管理面板入口：手动检查 Muse 登录状态、手动刷新 Cookie 会话，两项默认不自动执行；WASM/wasm32 管理任务检查通过（run 48944811040）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频能力仍受真实账号端到端验收和视频任务协议限制。当前阶段优先完善管理功能，跨平台打包与交付暂不纳入目标。
+状态：已实现 WASM Cookie 导入、受控 Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回。新增 `tasks.v1` 管理面板入口：手动检查 Chromium Runtime、手动检查 Muse 登录状态、手动刷新 Cookie 会话，三项默认不自动执行；WASM/wasm32 管理任务检查通过（run 48944811040）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频能力仍受真实账号端到端验收和视频任务协议限制。当前阶段优先完善管理功能，跨平台打包与交付暂不纳入目标。
 
 工作分支：`feat/muse-native-provider`
 
@@ -179,7 +179,7 @@ Runtime 必须做到：
 当前开发优先级已调整为管理能力，不以跨平台安装包和发布交付为阶段目标。
 
 Muse Provider 新增 `tasks.v1` 维护任务声明：
-- `检查 Muse 登录状态`：出现在 Agent2API 插件详情中的「后台维护任务」区域。
+- `检查 Muse 浏览器运行环境`：只读检查 Chromium 是否可发现、浏览器进程是否运行、当前账号是否已有隔离上下文、代理是否已绑定（只返回布尔状态，不泄露代理地址/凭据），以及临时上传/媒体句柄是否残留。
 - `刷新 Muse Cookie 会话`：同样出现在插件管理面板，可手动刷新并 CAS 写回 Muse 实际返回的 Cookie。
 - 两项任务默认关闭自动执行，用户可以手动点「立即执行」；也可以自行启用每日维护。
 - 检查前确认 Chromium Runtime 可用，再在宿主绑定的账号上下文中注入当前账号 Cookie，并访问固定 Muse 页面检查登录态。
