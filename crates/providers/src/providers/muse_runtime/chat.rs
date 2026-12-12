@@ -17,32 +17,50 @@ pub async fn send(
     account_key: &str,
     message: &str,
 ) -> Result<Value, String> {
-    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    if !valid_account_key(account_key) {
+        return Err("账号标识格式无效".to_string());
+    }
     if message.trim().is_empty() || message.len() > MAX_PROMPT_BYTES {
         return Err("聊天文本为空或超过 32 KiB 限制".to_string());
     }
     let (port, target_id) = {
         let mut slot = browser.lock().await;
-        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
-        if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
-        let context = runtime.contexts.get_mut(account_key)
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await {
+            return Err("Chromium Runtime 已停止".to_string());
+        }
+        let context = runtime
+            .contexts
+            .get_mut(account_key)
             .ok_or_else(|| "请先创建并验证该账号的 Muse 页面会话".to_string())?;
-        let target_id = context.target_id.clone()
+        let target_id = context
+            .target_id
+            .clone()
             .ok_or_else(|| "Muse 页面尚未初始化；请先验证账号会话".to_string())?;
         (runtime.port, target_id)
     };
 
     const COUNT: &str = r#"JSON.stringify({count:document.querySelectorAll('div.hatch-agent-bubble-bg, div[class*="hatch-agent-bubble-bg"]').length})"#;
-    let baseline = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-        "expression": COUNT,
-        "returnByValue": true
-    })).await?;
-    let baseline_count = baseline["result"]["value"].as_str()
+    let baseline = cdp_command_for_target(
+        port,
+        &target_id,
+        "Runtime.evaluate",
+        json!({
+            "expression": COUNT,
+            "returnByValue": true
+        }),
+    )
+    .await?;
+    let baseline_count = baseline["result"]["value"]
+        .as_str()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .and_then(|value| value["count"].as_u64())
         .unwrap_or(0);
     let encoded = js_string(message)?;
-    let expression = format!(r#"(() => {{
+    let expression = format!(
+        r#"(() => {{
         const prompt = {encoded};
         const visible = e => !!e && e.getClientRects().length > 0 &&
             getComputedStyle(e).visibility !== 'hidden';
@@ -62,13 +80,21 @@ pub async fn send(
         if (!send) return JSON.stringify({{ok:false,reason:'send_button_unavailable'}});
         send.click();
         return JSON.stringify({{ok:true}});
-    }})()"#);
-    let submitted = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-        "expression": expression,
-        "returnByValue": true,
-        "awaitPromise": true
-    })).await?;
-    let state = submitted["result"]["value"].as_str()
+    }})()"#
+    );
+    let submitted = cdp_command_for_target(
+        port,
+        &target_id,
+        "Runtime.evaluate",
+        json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true
+        }),
+    )
+    .await?;
+    let state = submitted["result"]["value"]
+        .as_str()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .unwrap_or_else(|| json!({}));
     if state["ok"] != true {
@@ -93,23 +119,41 @@ pub async fn send(
     let mut last_text = String::new();
     let mut stable = 0_u8;
     loop {
-        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-            "expression": READ,
-            "returnByValue": true
-        })).await?;
-        let snapshot = evaluated["result"]["value"].as_str()
+        let evaluated = cdp_command_for_target(
+            port,
+            &target_id,
+            "Runtime.evaluate",
+            json!({
+                "expression": READ,
+                "returnByValue": true
+            }),
+        )
+        .await?;
+        let snapshot = evaluated["result"]["value"]
+            .as_str()
             .and_then(|value| serde_json::from_str::<Value>(value).ok())
             .unwrap_or_else(|| json!({}));
         let text = snapshot["text"].as_str().unwrap_or("").trim();
         if text.len() > MAX_REPLY_BYTES {
             return Err("Muse 回复超过 64 KiB 限制".to_string());
         }
-        if !text.is_empty() && text == last_text { stable = stable.saturating_add(1); }
-        else { stable = 0; }
+        if !text.is_empty() && text == last_text {
+            stable = stable.saturating_add(1);
+        } else {
+            stable = 0;
+        }
         last_text = text.to_string();
         let current_count = snapshot["count"].as_u64().unwrap_or(baseline_count);
-        if current_count > baseline_count && !last_text.is_empty() && stable >= 2 && snapshot["stop"] != true {
-            return Ok(json!({"text":last_text,"completed":true,"streaming":false}));
+        if current_count > baseline_count
+            && !last_text.is_empty()
+            && stable >= 2
+            && snapshot["stop"] != true
+        {
+            return Ok(json!({
+                "text": last_text,
+                "completed": true,
+                "streaming": false
+            }));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err("等待 Muse 回复超时；请检查页面状态后重试".to_string());
