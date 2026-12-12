@@ -449,7 +449,7 @@ async fn verify_session(
     })()"#;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let evaluated = cdp_command_in_session(port, "Runtime.evaluate", json!({
+        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
             "expression": INSPECT,
             "returnByValue": true,
             "awaitPromise": true
