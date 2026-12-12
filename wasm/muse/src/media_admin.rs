@@ -7,7 +7,7 @@ const MAX_HISTORY: usize = 50;
 const MAX_PREVIEW_CHARS: usize = 240;
 
 /// Keep only a short prompt preview and safe media metadata in the encrypted
-/// account secret. Image bytes remain in the host resource response path.
+/// account secret. Image bytes are stored by the host's persistent, account-scoped media store.
 fn append_record(
     history: &mut Vec<Value>,
     now: i64,
@@ -121,7 +121,8 @@ pub fn summary() -> Result<Value> {
     Ok(json!({
         "count":result["count"],
         "limit":MAX_HISTORY,
-        "latest":latest
+        "latest":latest,
+        "asset_count":result["asset_count"]
     }))
 }
 
