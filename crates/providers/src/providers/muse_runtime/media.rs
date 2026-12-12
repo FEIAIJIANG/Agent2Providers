@@ -49,6 +49,105 @@ async fn image_sources(
         .map_err(|_| "Muse 图片附件列表格式无效".to_string())
 }
 
+const IMAGE_GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+async fn submit_image_prompt(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    prompt: &str,
+) -> Result<(), String> {
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await {
+            return Err("Chromium Runtime 已停止".to_string());
+        }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let encoded = serde_json::to_string(prompt).map_err(|_| "图片提示词编码失败".to_string())?;
+    let expression = format!(r#"(() => {{
+        const prompt = {encoded};
+        const visible = e => !!e && e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility !== 'hidden';
+        const composer = [...document.querySelectorAll('textarea')].find(visible);
+        if (!composer || composer.disabled) return JSON.stringify({{ok:false,reason:'composer_unavailable'}});
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        if (!setter) return JSON.stringify({{ok:false,reason:'composer_unavailable'}});
+        setter.call(composer, prompt);
+        composer.dispatchEvent(new Event('input', {{bubbles:true}}));
+        composer.dispatchEvent(new Event('change', {{bubbles:true}}));
+        const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible);
+        const send = buttons.find(e => {{
+            const label = (e.getAttribute('aria-label') || '') + ' ' +
+                (e.getAttribute('data-testid') || '') + ' ' + (e.innerText || '');
+            return /send|发送/i.test(label) && !/stop|停止/i.test(label) && !e.disabled;
+        }});
+        if (!send) return JSON.stringify({{ok:false,reason:'send_button_unavailable'}});
+        send.click();
+        return JSON.stringify({{ok:true}});
+    }})()"#);
+    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":expression,"returnByValue":true
+    })).await?;
+    let state = evaluated["result"]["value"].as_str()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .unwrap_or_else(|| json!({}));
+    if state["ok"] == true { return Ok(()); }
+    Err(match state["reason"].as_str() {
+        Some("composer_unavailable") => "Muse 图片输入框当前不可用".to_string(),
+        Some("send_button_unavailable") => "Muse 图片发送按钮当前不可用".to_string(),
+        _ => "Muse 未能接受图片生成提示词".to_string(),
+    })
+}
+
+async fn wait_for_new_image(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    baseline: &[String],
+) -> Result<(), String> {
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let baseline = serde_json::to_string(baseline).map_err(|_| "图片来源列表编码失败".to_string())?;
+    let expression = format!(r#"JSON.stringify((() => {{
+        const baseline = {baseline};
+        const roots = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"],div[class*="hatch-agent-bubble-bg"]')]
+            .filter(node => !node.closest('form,[class*="chat-user-bubble"],[class*="group/msg"]'));
+        const images = roots.flatMap(root => [...root.querySelectorAll('img')]);
+        const ready = images.some(image => {{
+            const src = image.currentSrc || image.src || '';
+            return !!src && !baseline.includes(src) && image.complete && image.naturalWidth > 0;
+        }});
+        const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]')]
+            .some(e => e.getClientRects().length > 0);
+        return {{ready,stop}};
+    }})())"#);
+    let deadline = tokio::time::Instant::now() + IMAGE_GENERATION_TIMEOUT;
+    loop {
+        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":expression,"returnByValue":true
+        })).await?;
+        let state = evaluated["result"]["value"].as_str()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .unwrap_or_else(|| json!({}));
+        if state["ready"] == true && state["stop"] != true {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("等待 Muse 图片生成超时；未重新提交请求".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    }
+}
+
 pub(super) async fn generate_image(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
@@ -62,11 +161,8 @@ pub(super) async fn generate_image(
         "Generate an image. Create the image itself rather than only describing it. Image prompt: {}",
         prompt
     );
-    let _assistant_text = super::chat::send(browser, account_key, &message).await?;
-    let current = image_sources(browser, account_key).await?;
-    if !current.iter().any(|source| !baseline.contains(source)) {
-        return Err("Muse 回复已结束，但没有检测到本次请求产生的新图片附件".to_string());
-    }
+    submit_image_prompt(browser, account_key, &message).await?;
+    wait_for_new_image(browser, account_key, &baseline).await?;
     let mut prepared = prepare_latest_image(browser, account_key).await?;
     prepared["generated"] = json!(true);
     Ok(prepared)
