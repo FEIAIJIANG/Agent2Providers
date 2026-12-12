@@ -208,7 +208,9 @@ mod tests {
                 }, 350);
             });
             </script>"#;
-        let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
+        let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
         let target = cdp_command(
             port,
             "Target.createTarget",
