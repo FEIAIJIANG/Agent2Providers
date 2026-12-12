@@ -175,7 +175,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("media.clear") => "media.clear",
                 _ => return Err(Error::unsupported()),
             };
-            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" || operation == "chat.send" || operation == "media.prepare_latest_image" || operation == "media.read_chunk" || operation == "media.clear" {
+            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" || operation == "chat.send" || operation == "media.generate_image" || operation == "media.prepare_latest_image" || operation == "media.read_chunk" || operation == "media.clear" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
                 match operation {
