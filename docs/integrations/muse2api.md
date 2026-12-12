@@ -46,16 +46,31 @@ Muse2API 是网页自动化服务，而非普通 HTTP 反代：
 - 图片生成 / 编辑支持参考素材。
 - 视频是异步任务：提交、轮询、取回内容；Muse 还提供任务结果下载路由。
 
-## 3. 浏览器 Runtime 的实现选择
+## 3. 浏览器 Runtime 的实现选择与宿主阻塞
 
-优先复用 Agent2API 已存在的 `native.helpers.v1` / `sdk::native_call` 机制，而不是新增一个可任意执行命令的 WASM 权限：
-- WASM 包在 `wasm.json` 里声明固定 helper ID；
-- 原生辅助包声明固定 helper 与 operation 列表；
-- 用户明确授权后，宿主按包版本和 digest 固定授权对象；
-- 原生 helper 只接受结构化操作，不暴露 shell、任意路径或任意 JavaScript 执行入口；
-- helper 通过宿主账号存储读取 Muse secret 和账号代理，并以 CAS 写回真实轮换 Cookie。
+**最新源码核对后的重要修正：目前不能直接把 `native.helpers.v1` 当作已向第三方 Muse 插件开放的接口。**
 
-建议 helper ID：`muse.browser.v1`。初始操作集需在实现前冻结，例如 browser 检测、按账号打开/关闭隔离上下文、执行已审核的 Muse 页面流程、读取任务进度、取消任务、分块读取媒体。每个 operation 都要有严格的参数 schema、超时和资源上限。
+已核实的事实：
+- Agent2Providers 的 `crates/providers` 是旧式独立原生 Provider 进程包，使用 `agent2api-provider-sdk` 的 `Provider` trait 和 stdin/stdout JSON-RPC；它不是 WASM 插件可调用的 Native Helper 服务。
+- 该 SDK 的 `PluginCtx` 暴露账号、代理、设置和台账回调，但 `Provider` trait / SDK 当前没有 `native_helpers()` 或 `native_call()` 这样的 helper 注册与调用入口。
+- Agent2API 的第三方 Provider 插件指南将 Provider 定义为 `wasm32-unknown-unknown` 沙箱包，并明确将部分本机凭据、Cookie 文件和官方 CLI 桥接能力列为官方保留能力。不能仅凭文档里出现 Native Helper 概念，就推断社区插件已获准使用。
+- 因此，单独在 `crates/providers` 增加一个 `muse-runtime` 原生 Provider，并不能让 `wasm/muse` 自动调用它；这样做会制造两个无法互通的插件入口。
+
+### 必须先补齐的宿主契约
+
+正确路径是先为 Agent2API 增加一项**明确向第三方开放、可用户授权的受限 Native Helper 宿主能力**，再实现 Muse Runtime。建议能力名暂定 `native.helpers.v1`，helper ID 固定为 `muse.browser.v1`。
+
+宿主能力的最低要求：
+- WASM 清单声明固定 helper ID；宿主安装/启用时显示权限说明，由用户明确授权。
+- helper 绑定包 ID、版本、内容 digest 与允许的调用方 provider，不能被其他插件借用。
+- 只允许结构化 operation：检测浏览器、启动/停止运行时、创建/销毁账号 BrowserContext、执行固定 Muse 页面流程、读取任务状态、取消任务、分块读取媒体。
+- 不提供 shell、任意文件路径、任意 JavaScript、任意 URL 或任意进程启动接口。
+- 宿主向 helper 提供最小化的账号 secret 与已解析代理；helper 不得自行枚举其他 provider 的账号。
+- 账号上下文、Cookie jar、下载目录、代理出口严格隔离；代理失败必须失败关闭。
+- 支持取消、超时、并发限制、崩溃回收、日志脱敏和宿主重启后的资源清理。
+- 大文件走宿主资源句柄/分块接口，不能依赖一次 JSON helper 调用承载媒体字节。
+
+在宿主能力正式开放前，**不实现一个无法被 WASM 调用的孤立原生进程，也不把 Muse 降级为普通 HTTP Provider**。先提交宿主协议提案和测试要求；待宿主 API 可用后，再在本仓库实现 helper 与 WASM 适配。
 
 Runtime 必须做到：
 - 每账号独立 BrowserContext、下载目录和代理出口；
@@ -119,10 +134,10 @@ Runtime 必须做到：
 - 对照 Agent2API WASM、native helper、scheduled task 和图片任务接口。
 - 确认视频任务缺少 Provider 级 API。
 
-### Phase 1 — 账号导入与 Runtime
+### Phase 1 — 账号导入与 Runtime 宿主契约
 - 编译、测试并修复 `wasm/muse` 账号导入。
-- 在原生 helper 包中实现固定的 Chromium 检测、启动、账号上下文隔离与关闭。
-- 接入代理和 Cookie 注入/读取，完成账号串扰与失败关闭测试。
+- 先在 Agent2API 提交并评审第三方可授权的 Native Helper 宿主能力；在接口未合入前，不创建无法互通的原生 helper 空壳。
+- 宿主接口合入后，再实现固定的 Chromium 检测、启动、账号上下文隔离、代理、Cookie 注入/读取与失败关闭测试。
 
 ### Phase 2 — 最小文本聊天
 - 固定 Muse 网页操作协议和取消语义。
