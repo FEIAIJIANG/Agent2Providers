@@ -162,6 +162,8 @@ pub(super) async fn read_chunk(
         "offset":offset,
         "next_offset":offset+actual,
         "length":actual,
+        "mime":handle.mime,
+        "total_size":handle.size,
         "done":offset+actual==handle.size,
         "data":data
     }))
@@ -203,6 +205,79 @@ pub(super) async fn clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn real_chromium_extracts_image_attachment_in_bounded_chunks() {
+        use super::super::{cdp_command, cdp_command_for_target, ensure_context, find_chromium, start_browser, stop_browser};
+
+        if find_chromium().is_none() {
+            assert!(std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
+                "CI requested a real Chromium media test but no supported browser was found");
+            return;
+        }
+
+        let browser = Mutex::new(None);
+        start_browser(&browser).await.expect("Chromium should start");
+        ensure_context(&browser, "media-test", Some("direct://".to_string()))
+            .await.expect("isolated media BrowserContext should be created");
+        let (port, context_id) = {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().expect("Chromium runtime");
+            (runtime.port, runtime.contexts["media-test"].id.clone())
+        };
+        let html = r#"<div class="hatch-agent-bubble-bg">
+            <div data-testid="hatch-chat-attachment-presentation-image">
+                <img id="generated-image">
+            </div>
+        </div>
+        <script>
+        const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+        document.querySelector('#generated-image').src = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+        </script>"#;
+        let encoded = url::form_urlencoded::byte_serialize(html.as_bytes())
+            .collect::<String>().replace('+', "%20");
+        let target = cdp_command(port, "Target.createTarget", json!({
+            "url":format!("data:text/html;charset=utf-8,{encoded}"),
+            "browserContextId":context_id
+        })).await.expect("fake media page should be created");
+        let target_id = target["targetId"].as_str().expect("page target id").to_string();
+        {
+            let mut slot = browser.lock().await;
+            slot.as_mut().expect("Chromium runtime")
+                .contexts.get_mut("media-test").expect("media context").target_id = Some(target_id.clone());
+        }
+        cdp_command_for_target(port, &target_id, "Page.enable", json!({}))
+            .await.expect("page domain should enable");
+        cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
+            .await.expect("runtime domain should enable");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+                "expression":"!!document.querySelector('img')?.complete && document.querySelector('img')?.naturalWidth === 1",
+                "returnByValue":true
+            })).await.expect("image readiness should be queryable");
+            if ready["result"]["value"] == true { break; }
+            assert!(tokio::time::Instant::now() < deadline, "fake image should load");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let prepared = prepare_latest_image(&browser, "media-test").await
+            .expect("latest Muse assistant image should be prepared");
+        let media_id = prepared["media_id"].as_str().expect("media id");
+        assert_eq!(prepared["mime"], "image/png");
+        assert!(prepared["size"].as_u64().unwrap_or(0) > 0);
+        let chunk = read_chunk(&browser, "media-test", media_id, 0, MAX_CHUNK_BYTES).await
+            .expect("media chunk should be readable");
+        assert_eq!(chunk["offset"], 0);
+        assert_eq!(chunk["done"], true);
+        assert_eq!(chunk["mime"], "image/png");
+        assert!(!chunk["data"].as_str().unwrap_or("").is_empty());
+        assert!(read_chunk(&browser, "media-test", "other-account-handle", 0, 32).await.is_err());
+        assert!(read_chunk(&browser, "media-test", media_id, prepared["size"].as_u64().unwrap_or(1), 32).await.is_err());
+        clear(&browser, "media-test", media_id).await.expect("media handle should clear");
+        let _ = stop_browser(&browser).await;
+    }
 
     #[test]
     fn chunk_limits_are_bounded_below_native_rpc_envelope() {
