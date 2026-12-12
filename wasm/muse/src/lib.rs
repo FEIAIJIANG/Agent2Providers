@@ -1,8 +1,8 @@
 //! Muse2API WASM provider bootstrap.
 //!
-//! Only account import is enabled in this milestone. Chat, images and videos
-//! stay disabled until the host-owned Chromium/CDP runtime is implemented and
-//! verified. Never turn a cookie import into an implicit live-session claim.
+//! Account import and an explicit, read-only Chromium runtime diagnostic are enabled.
+//! Chat, images and videos stay disabled until isolated BrowserContexts and the
+//! authenticated Muse workflow are implemented and verified.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -56,6 +56,13 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "provider.info" => Ok(metadata()),
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
+        "admin.action" => match params["action"].as_str() {
+            Some("runtime.check") if params["payload"].is_null() || params["payload"] == json!({}) => {
+                sdk::native_call("muse.browser.v1", "runtime.check", json!({}))
+            }
+            Some("runtime.check") => Err(Error::new("runtime.check 不接受参数")),
+            _ => Err(Error::unsupported()),
+        },
         "images.capabilities" => Ok(json!({
             "generation": false,
             "editing": false,
