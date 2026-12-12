@@ -548,6 +548,23 @@ mod tests {
     }
 
     #[test]
+    fn image_prompt_validation_applies_supported_options_and_rejects_multiple_outputs() {
+        let prompt = image_prompt_from_body(&json!({
+            "prompt":"a quiet forest",
+            "size":"1024x1024",
+            "quality":"high",
+            "style":"natural",
+            "n":1
+        })).expect("valid image prompt");
+        assert!(prompt.contains("a quiet forest"));
+        assert!(prompt.contains("1024x1024"));
+        assert!(prompt.contains("high"));
+        assert!(prompt.contains("natural"));
+        assert!(image_prompt_from_body(&json!({"prompt":"test","n":2})).is_err());
+        assert!(image_prompt_from_body(&json!({"prompt":"test","background":"transparent"})).is_err());
+    }
+
+    #[test]
     fn image_generation_is_advertised_but_editing_and_chat_remain_disabled() {
         let meta = metadata();
         let image_caps = handle("images.capabilities", Value::Null).expect("image capability response");
