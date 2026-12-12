@@ -110,8 +110,8 @@ mod tests {
         assert_eq!(tasks.len(), 4);
         assert_eq!(tasks[0].id, RUNTIME_CHECK);
         assert_eq!(tasks[1].id, SESSION_CHECK);
-        assert_eq!(tasks[2].id, SESSION_REFRESH);
-        assert_eq!(tasks[3].id, MEDIA_HISTORY);
+        assert_eq!(tasks[2].id, MEDIA_HISTORY);
+        assert_eq!(tasks[3].id, SESSION_REFRESH);
         assert!(tasks.iter().all(|task| !task.enabled));
         assert!(tasks.iter().all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
         assert_eq!(categories()[RUNTIME_CHECK], "maintenance");
