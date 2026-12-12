@@ -389,9 +389,18 @@ pub(super) async fn generate_image(
         "Generate an image. Create the image itself rather than only describing it. Image prompt: {}",
         prompt
     );
-    submit_image_prompt(browser, account_key, &message).await?;
-    wait_for_new_image(browser, account_key, &baseline).await?;
-    let mut prepared = prepare_latest_image(browser, account_key).await?;
+    if let Err(error) = submit_image_prompt(browser, account_key, &message).await {
+        let _ = clear_uploads(browser, account_key).await;
+        return Err(error);
+    }
+    if let Err(error) = wait_for_new_image(browser, account_key, &baseline).await {
+        let _ = clear_uploads(browser, account_key).await;
+        return Err(error);
+    }
+    let prepared_result = prepare_latest_image(browser, account_key).await;
+    let cleanup_result = clear_uploads(browser, account_key).await;
+    let mut prepared = prepared_result?;
+    cleanup_result?;
     prepared["generated"] = json!(true);
     Ok(prepared)
 }
