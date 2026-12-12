@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI。Chromium、聊天、图片和视频尚未实现。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI（run 48926203349）。Chromium、聊天、图片和视频尚未实现。
 
 工作分支：`feat/muse-native-provider`
 
@@ -99,7 +99,7 @@ Runtime 必须做到：
 
 | Muse 功能 | 目标实现 | 状态 |
 |---|---|---|
-| Cookie 手工 / 文件导入 | WASM account.normalize | 已写入初版，未编译 |
+| Cookie 手工 / 文件导入 | WASM account.normalize | 已通过单元测试与 wasm32 编译检查；尚未端到端验收 |
 | Cookie secret 与脱敏 public | Agent2API 加密账号存储 | 已接入接口形态，未运行验收 |
 | 多账号与标签、启停、删除 | Agent2API 通用账号 UI | 可复用，待端到端验证 |
 | 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 待实现 |
