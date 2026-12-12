@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn image_generation_is_advertised_but_editing_and_chat_remain_disabled() {
+    fn image_generation_and_editing_are_advertised_but_chat_remains_disabled() {
         let meta = metadata();
         let image_caps = handle("images.capabilities", Value::Null).expect("image capability response");
         assert_eq!(image_caps["generation"], true);
