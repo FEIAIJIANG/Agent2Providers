@@ -3,7 +3,7 @@
 //! 该 Provider 不提供模型或账号能力，只向已授权的 Muse WASM Provider
 //! 暴露严格受限的本机 Runtime 探测操作。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::{PluginCtx, Provider, ProviderMeta, SendFuture};
@@ -99,6 +99,7 @@ impl Provider for MuseRuntimeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn discovers_only_named_executables_in_path_directories() {
