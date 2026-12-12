@@ -32,6 +32,15 @@ pub async fn send(
         (runtime.port, target_id)
     };
 
+    const COUNT: &str = r#"JSON.stringify({count:document.querySelectorAll('div.hatch-agent-bubble-bg, div[class*="hatch-agent-bubble-bg"]').length})"#;
+    let baseline = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression": COUNT,
+        "returnByValue": true
+    })).await?;
+    let baseline_count = baseline["result"]["value"].as_str()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .and_then(|value| value["count"].as_u64())
+        .unwrap_or(0);
     let encoded = js_string(message)?;
     let expression = format!(r#"(() => {{
         const prompt = {encoded};
@@ -78,7 +87,7 @@ pub async fn send(
         const text = (last?.innerText || '').trim();
         const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]')].some(visible);
         const composer = [...document.querySelectorAll('textarea')].find(visible);
-        return JSON.stringify({text,stop,composerReady:!!composer && !composer.disabled});
+        return JSON.stringify({text,stop,count:assistants.length,composerReady:!!composer && !composer.disabled});
     })()"#;
     let deadline = tokio::time::Instant::now() + CHAT_TIMEOUT;
     let mut last_text = String::new();
@@ -98,7 +107,8 @@ pub async fn send(
         if !text.is_empty() && text == last_text { stable = stable.saturating_add(1); }
         else { stable = 0; }
         last_text = text.to_string();
-        if !last_text.is_empty() && stable >= 2 && snapshot["stop"] != true {
+        let current_count = snapshot["count"].as_u64().unwrap_or(baseline_count);
+        if current_count > baseline_count && !last_text.is_empty() && stable >= 2 && snapshot["stop"] != true {
             return Ok(json!({"text":last_text,"completed":true,"streaming":false}));
         }
         if tokio::time::Instant::now() >= deadline {
