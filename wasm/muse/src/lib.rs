@@ -55,7 +55,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "ping" => Ok(json!(true)),
         "provider.info" => Ok(metadata()),
         "account.normalize" => account::normalize(&params),
-        "account.view" => account::view(&params["secret"]),
+        "account.view" => Ok(account::view(&params["secret"])),
         "images.capabilities" => Ok(json!({
             "generation": false,
             "editing": false,
