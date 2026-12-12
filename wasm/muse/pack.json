@@ -1,0 +1,22 @@
+{
+  "id": "agent2api-wasm-muse",
+  "name": "Muse2API",
+  "description": "Muse Cookie 账号导入与安全凭证存储；浏览器运行时和对话能力将在宿主桥接完成并验收后开放。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "provider_category": "agent",
+  "license": "AGPL-3.0-only",
+  "providers": [
+    {
+      "id": "muse",
+      "label": "Muse2API",
+      "order": 100,
+      "default_enabled": false
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "muse.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/ProvidersPlugin/Agent2Providers"
+}
