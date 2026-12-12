@@ -326,6 +326,110 @@ async fn cdp_command_for_target(
     Ok(response["result"].clone())
 }
 
+async fn cdp_set_file_input(
+    port: u16,
+    target_id: &str,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4)).build()
+        .map_err(|_| "无法创建本机 CDP 客户端".to_string())?;
+    let version: Value = client.get(format!("http://127.0.0.1:{port}/json/version"))
+        .send().await.map_err(|_| "无法连接本机 Chromium DevTools".to_string())?
+        .error_for_status().map_err(|_| "Chromium DevTools 返回错误状态".to_string())?
+        .json().await.map_err(|_| "无法解析 Chromium DevTools 信息".to_string())?;
+    let endpoint = version["webSocketDebuggerUrl"].as_str()
+        .ok_or_else(|| "Chromium 未提供浏览器级 CDP WebSocket".to_string())?;
+    if !endpoint.starts_with(&format!("ws://127.0.0.1:{port}/")) {
+        return Err("拒绝连接非本机 Chromium DevTools 地址".to_string());
+    }
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
+        .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
+        .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
+    socket.send(Message::Text(json!({
+        "id":1,"method":"Target.attachToTarget",
+        "params":{"targetId":target_id,"flatten":true}
+    }).to_string().into())).await.map_err(|_| "附加 Muse 页面失败".to_string())?;
+    let attached = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(1) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待 CDP 附加响应超时".to_string())??;
+    if !attached["error"].is_null() { return Err("Chromium 拒绝附加 Muse 页面".to_string()); }
+    let session_id = attached["result"]["sessionId"].as_str()
+        .ok_or_else(|| "Chromium 未返回 Muse 页面会话".to_string())?.to_string();
+
+    socket.send(Message::Text(json!({"id":2,"sessionId":session_id,"method":"DOM.enable","params":{}})
+        .to_string().into())).await.map_err(|_| "启用 Muse DOM 域失败".to_string())?;
+    let enabled = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(2) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待 DOM.enable 超时".to_string())??;
+    if !enabled["error"].is_null() { return Err("Chromium 拒绝启用 Muse DOM 域".to_string()); }
+
+    const FIND_INPUT: &str = r#"(() => {
+        const roots = (() => {
+            const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+            const legacy = overlay ? (overlay.closest('form') || overlay.parentElement?.parentElement?.parentElement) : null;
+            if (legacy) return [legacy];
+            const textarea = document.querySelector('textarea');
+            if (!textarea) return [];
+            const form = textarea.closest('form');
+            if (form) return [form];
+            const out = []; let node = textarea.parentElement;
+            for (let i=0;i<4 && node && node!==document.body;i++,node=node.parentElement) out.push(node);
+            return out;
+        })();
+        const inputs = [...document.querySelectorAll('input[type="file"]')];
+        for (const root of roots) {
+            const input = inputs.find(candidate => root.contains(candidate));
+            if (input) return input;
+        }
+        return null;
+    })()"#;
+    socket.send(Message::Text(json!({
+        "id":3,"sessionId":session_id,"method":"Runtime.evaluate",
+        "params":{"expression":FIND_INPUT,"returnByValue":false}
+    }).to_string().into())).await.map_err(|_| "查找 Muse 上传控件失败".to_string())?;
+    let evaluated = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(3) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待上传控件查询超时".to_string())??;
+    if !evaluated["error"].is_null() { return Err("Chromium 无法查询 Muse 上传控件".to_string()); }
+    let object_id = evaluated["result"]["result"]["objectId"].as_str()
+        .ok_or_else(|| "Muse 页面找不到参考素材上传控件".to_string())?;
+
+    socket.send(Message::Text(json!({
+        "id":4,"sessionId":session_id,"method":"DOM.setFileInputFiles",
+        "params":{"files":[path.to_string_lossy()],"objectId":object_id}
+    }).to_string().into())).await.map_err(|_| "设置 Muse 参考素材失败".to_string())?;
+    let set = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(4) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待文件选择完成超时".to_string())??;
+    let _ = socket.close(None).await;
+    if !set["error"].is_null() { return Err("Chromium 未能设置 Muse 参考素材文件".to_string()); }
+    Ok(())
+}
+
 async fn ensure_context(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
