@@ -26,5 +26,7 @@ jobs:
           components: rustfmt
       - name: Format Muse package
         run: cargo fmt --manifest-path wasm/muse/Cargo.toml
+      - name: Run Muse account tests
+        run: cargo test --manifest-path wasm/Cargo.toml -p agent2api-wasm-muse
       - name: Check Muse WASM package
         run: cargo check --manifest-path wasm/Cargo.toml -p agent2api-wasm-muse --target wasm32-unknown-unknown
