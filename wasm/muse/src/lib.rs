@@ -49,6 +49,41 @@ fn metadata() -> Value {
     })
 }
 
+fn merge_rotated_cookies(before: &Value, rotated: &Value) -> Result<Value> {
+    let cookies = rotated["cookies"].as_object()
+        .ok_or_else(|| Error::http(502, "Muse Runtime 未返回有效 Cookie"))?;
+    if cookies.len() > 128 {
+        return Err(Error::http(502, "Muse 轮换后的 Cookie 数量超出安全上限"));
+    }
+    let mut total = 0usize;
+    for (name, value) in cookies {
+        let value = value.as_str().ok_or_else(|| Error::http(502, "Muse 返回了无效 Cookie 值"))?;
+        if name.is_empty() || name.len() > 256 || value.len() > 16 * 1024
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            || value.bytes().any(|byte| byte.is_ascii_control() || byte == b';') {
+            return Err(Error::http(502, "Muse 返回的 Cookie 不符合安全限制"));
+        }
+        total = total.saturating_add(name.len()).saturating_add(value.len());
+    }
+    if total > 64 * 1024 {
+        return Err(Error::http(502, "Muse 轮换后的 Cookie 总长度超出安全上限"));
+    }
+    if cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(Error::http(502, "Muse 会话未返回有效 hatch_sess；旧 Cookie 保持不变"));
+    }
+    let expires = rotated.get("expires").and_then(Value::as_object)
+        .filter(|items| items.len() <= 128)
+        .cloned().unwrap_or_default();
+    if expires.values().any(|value| value.as_i64().is_none_or(|expiry| expiry <= 0)) {
+        return Err(Error::http(502, "Muse 返回了无效 Cookie 过期时间"));
+    }
+    let mut next = before.clone();
+    next["cookies"] = json!(cookies);
+    next["cookies_exp"] = json!(expires);
+    next["session_status"] = json!("verified");
+    Ok(next)
+}
+
 fn refresh_session(params: &Value) -> Result<Value> {
     let account_key = params["payload"]["account_key"].as_str()
         .filter(|value| !value.is_empty())
@@ -84,18 +119,12 @@ fn refresh_session(params: &Value) -> Result<Value> {
         _ => return Err(Error::http(503, "Muse 登录状态暂时无法确认；未修改账号 Cookie")),
     }
     let rotated = sdk::native_call("muse.browser.v1", "context.get_cookies", json!({"account_key":account_key}))?;
-    let next_cookies = rotated["cookies"].as_object()
+    if rotated.to_string().len() > 96 * 1024 {
+        return Err(Error::http(502, "Muse 轮换后的 Cookie 响应超出安全上限"));
+    }
+    let next = merge_rotated_cookies(&before, &rotated)?;
+    let next_cookies = next["cookies"].as_object()
         .ok_or_else(|| Error::http(502, "Muse Runtime 未返回有效 Cookie"))?;
-    if next_cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Err(Error::http(502, "Muse 会话轮换未返回有效 hatch_sess；旧 Cookie 保持不变"));
-    }
-    if next_cookies.len() > 128 || rotated.to_string().len() > 96 * 1024 {
-        return Err(Error::http(502, "Muse 轮换后的 Cookie 超出安全上限"));
-    }
-    let mut next = before.clone();
-    next["cookies"] = json!(next_cookies);
-    next["cookies_exp"] = rotated.get("expires").cloned().unwrap_or_else(|| json!({}));
-    next["session_status"] = json!("verified");
     if next == before {
         return Ok(json!({"status":"authenticated","updated":false,"cookieCount":next_cookies.len()}));
     }
@@ -161,6 +190,33 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_cookie_merge_requires_valid_session_and_preserves_account_metadata() {
+        let before = json!({
+            "name":"Muse account",
+            "uid":"user-123",
+            "source":"manual",
+            "cookies":{"hatch_sess":"old"},
+            "cookies_exp":{},
+            "session_status":"imported_unverified"
+        });
+        let rotated = json!({
+            "cookies":{"hatch_sess":"new","theme":"dark"},
+            "expires":{"hatch_sess":1900000000}
+        });
+        let next = merge_rotated_cookies(&before, &rotated).expect("valid rotated cookies");
+        assert_eq!(next["cookies"]["hatch_sess"], "new");
+        assert_eq!(next["cookies_exp"]["hatch_sess"], 1900000000);
+        assert_eq!(next["uid"], "user-123");
+        assert_eq!(next["name"], "Muse account");
+        assert_eq!(next["session_status"], "verified");
+        assert!(merge_rotated_cookies(&before, &json!({"cookies":{"other":"x"}})).is_err());
+        assert!(merge_rotated_cookies(&before, &json!({
+            "cookies":{"hatch_sess":"new"},
+            "expires":{"hatch_sess":-1}
+        })).is_err());
+    }
 
     #[test]
     fn capabilities_remain_disabled_until_runtime_is_verified() {
