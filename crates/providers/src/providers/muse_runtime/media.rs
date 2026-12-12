@@ -291,14 +291,24 @@ mod tests {
             let runtime = slot.as_ref().expect("Chromium runtime");
             (runtime.port, runtime.contexts["media-test"].id.clone())
         };
-        let html = r#"<div class="hatch-agent-bubble-bg">
-            <div data-testid="hatch-chat-attachment-presentation-image">
-                <img id="generated-image">
-            </div>
+        let html = r#"<div id="composer">
+            <textarea></textarea>
+            <button aria-label="Send">Send</button>
         </div>
         <script>
-        const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
-        document.querySelector('#generated-image').src = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+        document.querySelector('button').addEventListener('click', () => {
+            const bubble = document.createElement('div');
+            bubble.className = 'hatch-agent-bubble-bg';
+            bubble.innerText = 'Image generated';
+            const attachment = document.createElement('div');
+            attachment.setAttribute('data-testid','hatch-chat-attachment-presentation-image');
+            const image = document.createElement('img');
+            const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+            image.src = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+            attachment.appendChild(image);
+            bubble.appendChild(attachment);
+            document.body.appendChild(bubble);
+        });
         </script>"#;
         let encoded = url::form_urlencoded::byte_serialize(html.as_bytes())
             .collect::<String>().replace('+', "%20");
@@ -328,8 +338,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let prepared = prepare_latest_image(&browser, "media-test").await
-            .expect("latest Muse assistant image should be prepared");
+        let prepared = generate_image(&browser, "media-test", "a blue bird on a branch").await
+            .expect("image generation flow should submit prompt and prepare the new attachment");
         let media_id = prepared["media_id"].as_str().expect("media id");
         assert_eq!(prepared["mime"], "image/png");
         assert!(prepared["size"].as_u64().unwrap_or(0) > 0);
