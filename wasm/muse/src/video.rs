@@ -276,7 +276,7 @@ fn process_task(task: &Value) -> Result<bool> {
                 if latest["status"] == "processing" || latest["status"] == "cancel_pending" {
                     let status = if latest["status"] == "cancel_pending" { "canceled" } else { "failed" };
                     let code = if status == "canceled" { None } else { Some("video_persist_failed") };
-                    let message = if status == "canceled" { None } else { Some(error.to_string()) };
+                    let message = if status == "canceled" { None } else { Some(error.message.clone()) };
                     let _ = advance(&latest, status, code, message);
                 }
             }
