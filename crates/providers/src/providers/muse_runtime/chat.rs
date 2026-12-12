@@ -168,6 +168,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_chromium_submits_prompt_and_reads_new_assistant_reply() {
+        let _test_guard = super::super::CHROMIUM_TEST_LOCK.lock().await;
         use super::super::{
             cdp_command, ensure_context, find_chromium, start_browser, stop_browser,
         };
