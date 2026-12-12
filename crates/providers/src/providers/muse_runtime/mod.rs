@@ -3,6 +3,8 @@
 //! 该 Provider 不提供模型或账号能力，只向已授权的 Muse WASM Provider
 //! 暴露严格受限的本机 Chromium Runtime 操作。
 
+mod chat;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -26,6 +28,7 @@ const OP_CONTEXT_DISPOSE: &str = "context.dispose";
 const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
 const OP_SESSION_VERIFY: &str = "session.verify";
 const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
+const OP_CHAT_SEND: &str = "chat.send";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -567,7 +570,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND],
         })]
     }
 
@@ -616,6 +619,15 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
+                }
+                OP_CHAT_SEND => {
+                    let fields = payload.as_object().ok_or_else(|| "聊天参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("聊天操作只接受宿主账号绑定和消息文本".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let message = fields.get("message").and_then(Value::as_str)
+                        .ok_or_else(|| "聊天消息必须是文本".to_string())?;
+                    chat::send(&self.browser, key, message).await
                 }
                 OP_SESSION_VERIFY => {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
