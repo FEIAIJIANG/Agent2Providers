@@ -1,7 +1,7 @@
 {
   "id": "agent2api-wasm-muse",
   "name": "Muse2API",
-  "description": "Muse Cookie 账号导入与安全凭证存储；浏览器运行时和对话能力将在宿主桥接完成并验收后开放。",
+  "description": "Muse Cookie 账号导入、隔离 Chromium Runtime 与安全会话刷新；聊天、图片和视频能力仍在开发及验收中。",
   "version": "0.1.0",
   "protocol": 1,
   "provider_category": "agent",
