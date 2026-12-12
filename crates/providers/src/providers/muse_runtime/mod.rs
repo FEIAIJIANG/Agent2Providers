@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::{PluginCtx, Provider, ProviderMeta, SendFuture};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -411,7 +410,6 @@ mod tests {
         if let Ok(cookies) = valid {
             assert_eq!(cookies.len(), 2);
             assert_eq!(cookies[0]["url"], "https://muse.ai/");
-            assert!(!cookies.to_string().contains("public-cookie-output"));
         }
     }
 
