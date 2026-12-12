@@ -1,0 +1,134 @@
+//! Bounded, account-scoped image activity history for Muse management.
+
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+
+const HISTORY_FIELD: &str = "media_history";
+const MAX_HISTORY: usize = 50;
+const MAX_PREVIEW_CHARS: usize = 240;
+
+/// Keep only a short prompt preview and safe media metadata in the encrypted
+/// account secret. Image bytes remain in the host resource response path.
+fn append_record(
+    history: &mut Vec<Value>,
+    now: i64,
+    prompt: &str,
+    operation: &str,
+    mime: &str,
+    size: u64,
+) {
+    let preview: String = prompt.chars().take(MAX_PREVIEW_CHARS).collect();
+    let id = format!("image-{now}-{}", history.len());
+    history.push(json!({
+        "id":id,
+        "created_at":now,
+        "operation":operation,
+        "status":"completed",
+        "prompt_preview":preview,
+        "mime":mime,
+        "size_bytes":size
+    }));
+    if history.len() > MAX_HISTORY {
+        let excess = history.len() - MAX_HISTORY;
+        history.drain(0..excess);
+    }
+}
+
+pub fn record(prompt: &str, operation: &str, mime: &str, size: u64) -> bool {
+    if !matches!(operation, "generation" | "editing")
+        || !matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+        || size == 0
+        || size > 32 * 1024 * 1024
+    {
+        return false;
+    }
+    let Ok(record) = sdk::account() else { return false; };
+    if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
+        return false;
+    }
+    let before = record["secret"].clone();
+    let mut history = before[HISTORY_FIELD].as_array().cloned().unwrap_or_default();
+    append_record(&mut history, sdk::now(), prompt, operation, mime, size);
+    let mut next = before.clone();
+    next[HISTORY_FIELD] = json!(history);
+    sdk::host("account.update", json!({
+        "expect":before,
+        "secret":next.clone(),
+        "public":super::account::view(&next)
+    })).is_ok_and(|saved| saved["updated"] == true)
+}
+
+/// Return newest-first metadata only; never expose cookies or media bytes.
+pub fn list() -> Result<Value> {
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") {
+        return Err(Error::http(409, "当前账号不是 Muse 账号"));
+    }
+    let mut entries = record["secret"][HISTORY_FIELD].as_array().cloned().unwrap_or_default();
+    entries.reverse();
+    Ok(json!({"count":entries.len(),"limit":MAX_HISTORY,"items":entries}))
+}
+
+/// Clear only the activity index. It does not delete host API response resources.
+pub fn clear() -> Result<Value> {
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") {
+        return Err(Error::http(409, "当前账号不是 Muse 账号"));
+    }
+    let before = record["secret"].clone();
+    let count = before[HISTORY_FIELD].as_array().map_or(0, Vec::len);
+    if count == 0 {
+        return Ok(json!({"cleared":false,"count":0}));
+    }
+    let mut next = before.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.remove(HISTORY_FIELD);
+    }
+    let saved = sdk::host("account.update", json!({
+        "expect":before,
+        "secret":next.clone(),
+        "public":super::account::view(&next)
+    }))?;
+    if saved["updated"] != true {
+        return Err(Error::http(409, "Muse 账号在清理历史期间发生变化；未覆盖并发更新"));
+    }
+    Ok(json!({"cleared":true,"count":count}))
+}
+
+pub fn summary() -> Result<Value> {
+    let result = list()?;
+    let latest = result["items"].as_array().and_then(|items| items.first()).cloned();
+    Ok(json!({
+        "count":result["count"],
+        "limit":MAX_HISTORY,
+        "latest":latest
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_is_bounded_and_keeps_only_safe_metadata() {
+        let mut history = Vec::new();
+        for index in 0..55 {
+            append_record(&mut history, index, &format!("prompt {index}"), "generation", "image/png", 1024);
+        }
+        assert_eq!(history.len(), MAX_HISTORY);
+        assert_eq!(history[0]["created_at"], 5);
+        assert_eq!(history[49]["created_at"], 54);
+        assert_eq!(history[0]["status"], "completed");
+        assert_eq!(history[0]["mime"], "image/png");
+        assert!(history[0].get("cookies").is_none());
+        assert!(history[0].get("resource").is_none());
+    }
+
+    #[test]
+    fn history_prompt_preview_is_bounded_by_characters() {
+        let mut history = Vec::new();
+        append_record(&mut history, 1, &"界".repeat(500), "editing", "image/webp", 4096);
+        assert_eq!(history[0]["prompt_preview"].as_str().map(str::chars).map(Iterator::count), Some(MAX_PREVIEW_CHARS));
+    }
+}
