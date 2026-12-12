@@ -272,6 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_chromium_extracts_image_attachment_in_bounded_chunks() {
+        let _test_guard = super::super::CHROMIUM_TEST_LOCK.lock().await;
         use super::super::{cdp_command, cdp_command_for_target, ensure_context, find_chromium, start_browser, stop_browser};
 
         if find_chromium().is_none() {
