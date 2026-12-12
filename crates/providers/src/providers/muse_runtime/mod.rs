@@ -872,11 +872,17 @@ mod tests {
             let slot = browser.lock().await;
             slot.as_ref().expect("Chromium runtime").contexts["proxy-account"].id.clone()
         };
-        cdp_command(browser.lock().await.as_ref().expect("Chromium runtime").port,
-            "Target.createTarget",
-            json!({"url":"http://muse-proxy-test.invalid/","browserContextId":context_id}))
+        let port = browser.lock().await.as_ref().expect("Chromium runtime").port;
+        let target = cdp_command(port, "Target.createTarget",
+            json!({"url":"about:blank","browserContextId":context_id}))
             .await.expect("page should be created inside proxy-bound context");
-        let request = tokio::time::timeout(Duration::from_secs(8), request_rx)
+        let target_id = target["targetId"].as_str().expect("target id");
+        cdp_command_for_target(port, target_id, "Page.enable", json!({}))
+            .await.expect("proxy test page should enable navigation");
+        cdp_command_for_target(port, target_id, "Page.navigate",
+            json!({"url":"http://muse-proxy-test.invalid/"}))
+            .await.expect("proxy test page should navigate through its account context");
+        let request = tokio::time::timeout(Duration::from_secs(12), request_rx)
             .await.expect("Chrome should reach the selected proxy")
             .expect("proxy should receive a request");
         let _ = dispose_context(&browser, "proxy-account").await;
