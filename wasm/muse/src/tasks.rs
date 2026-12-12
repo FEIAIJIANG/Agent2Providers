@@ -8,6 +8,7 @@ const SESSION_REFRESH: &str = "session_refresh";
 const MEDIA_HISTORY: &str = "media_history_summary";
 const MEDIA_HISTORY_CLEAR: &str = "media_history_clear";
 const MEDIA_ASSETS_CLEAR: &str = "media_assets_clear";
+const VIDEO_WORKER: &str = "video_task_worker";
 
 pub fn list() -> Value {
     json!([
@@ -62,6 +63,16 @@ pub fn list() -> Value {
             legacy_config: None,
         },
         tasks::Task {
+            id: VIDEO_WORKER.into(),
+            label: "处理 Muse 视频生成队列".into(),
+            enabled: true,
+            times: Vec::new(),
+            interval_ms: Some(60 * 1000),
+            utc_offset_minutes: 0,
+            checkin: false,
+            legacy_config: None,
+        },
+        tasks::Task {
             id: SESSION_REFRESH.into(),
             label: "刷新 Muse Cookie 会话".into(),
             enabled: false,
@@ -81,7 +92,8 @@ pub fn categories() -> Value {
         SESSION_REFRESH: tasks::Category::Maintenance,
         MEDIA_HISTORY: tasks::Category::Maintenance,
         MEDIA_HISTORY_CLEAR: tasks::Category::Maintenance,
-        MEDIA_ASSETS_CLEAR: tasks::Category::Maintenance
+        MEDIA_ASSETS_CLEAR: tasks::Category::Maintenance,
+        VIDEO_WORKER: tasks::Category::Maintenance
     })
 }
 
@@ -138,6 +150,13 @@ pub fn run(params: &Value) -> Result<Value> {
             };
             Ok(tasks::result(true, &message))
         }
+        VIDEO_WORKER => {
+            let result = super::video::run_worker()?;
+            let processed = result["processed"].as_u64().unwrap_or(0);
+            let failed = result["failed"].as_u64().unwrap_or(0);
+            Ok(tasks::result(failed == 0,
+                &format!("Muse 视频队列检查完成：处理 {processed} 项，失败 {failed} 项。")))
+        }
         SESSION_REFRESH => {
             let result = super::refresh_session(params)?;
             let updated = result["updated"] == true;
@@ -158,14 +177,16 @@ mod tests {
     #[test]
     fn session_check_is_a_manual_first_maintenance_task() {
         let tasks: Vec<tasks::Task> = serde_json::from_value(list()).expect("valid task list");
-        assert_eq!(tasks.len(), 6);
+        assert_eq!(tasks.len(), 7);
         assert_eq!(tasks[0].id, RUNTIME_CHECK);
         assert_eq!(tasks[1].id, SESSION_CHECK);
         assert_eq!(tasks[2].id, MEDIA_HISTORY);
         assert_eq!(tasks[3].id, MEDIA_HISTORY_CLEAR);
         assert_eq!(tasks[4].id, MEDIA_ASSETS_CLEAR);
-        assert_eq!(tasks[5].id, SESSION_REFRESH);
-        assert!(tasks.iter().all(|task| !task.enabled));
+        assert_eq!(tasks[5].id, VIDEO_WORKER);
+        assert_eq!(tasks[6].id, SESSION_REFRESH);
+        assert!(tasks.iter().filter(|task| task.id != VIDEO_WORKER).all(|task| !task.enabled));
+        assert!(tasks.iter().find(|task| task.id == VIDEO_WORKER).is_some_and(|task| task.enabled));
         assert!(tasks.iter().all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
         assert_eq!(categories()[RUNTIME_CHECK], "maintenance");
         assert_eq!(categories()[SESSION_CHECK], "maintenance");
