@@ -214,12 +214,23 @@ pub(super) async fn clear_uploads(
             (runtime.port, ())
         };
         let expression = r#"(() => {
+            const roots = (() => {
+                const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+                const legacy = overlay ? (overlay.closest('form') || overlay.parentElement?.parentElement?.parentElement) : null;
+                if (legacy) return [legacy];
+                const textarea = document.querySelector('textarea');
+                if (!textarea) return [];
+                const form = textarea.closest('form');
+                if (form) return [form];
+                const out = []; let node = textarea.parentElement;
+                for (let i=0;i<4 && node && node!==document.body;i++,node=node.parentElement) out.push(node);
+                return out;
+            })();
             const rx = /remove\s*attachment|移除附件|删除附件|移除|删除/i;
-            const buttons = [...document.querySelectorAll('button[aria-label]')].filter(button =>
-                rx.test(button.getAttribute('aria-label') || '') &&
-                !button.closest('[class*=chat-user-bubble],[class*="group/msg"]'));
+            const buttons = roots.flatMap(root => [...root.querySelectorAll('button[aria-label]')])
+                .filter(button => rx.test(button.getAttribute('aria-label') || ''));
             buttons.forEach(button => button.click());
-            document.querySelectorAll('input[type="file"]').forEach(input => { input.value = ''; });
+            roots.forEach(root => root.querySelectorAll('input[type="file"]').forEach(input => { input.value = ''; }));
             return buttons.length;
         })()"#;
         let _ = cdp_command_for_target(port, &target, "Runtime.evaluate", json!({
