@@ -3,6 +3,7 @@
 use super::{cdp_command_for_target, valid_account_key, BrowserRuntime};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
@@ -14,7 +15,6 @@ pub(super) struct UploadHandle {
     path: std::path::PathBuf,
     size: u64,
     offset: u64,
-    mime: String,
 }
 
 pub(super) async fn begin_upload(
@@ -59,7 +59,7 @@ pub(super) async fn begin_upload(
         return Err("无法创建参考素材临时文件".to_string());
     }
     context.uploads.insert(upload_id.to_string(), UploadHandle {
-        dir, path, size, offset: 0, mime: mime.to_string()
+        dir, path, size, offset: 0
     });
     Ok(json!({"upload_id":upload_id,"size":size,"chunk_bytes":MAX_CHUNK_BYTES}))
 }
