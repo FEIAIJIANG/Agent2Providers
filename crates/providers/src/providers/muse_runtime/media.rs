@@ -655,10 +655,17 @@ mod tests {
         };
         let html = r#"<div id="composer">
             <textarea></textarea>
+            <input id="reference" type="file" style="display:none">
             <button aria-label="Send">Send</button>
         </div>
         <script>
-        document.querySelector('button').addEventListener('click', () => {
+        document.querySelector('#reference').addEventListener('change', () => {
+            const remove = document.createElement('button');
+            remove.setAttribute('aria-label','Remove attachment');
+            remove.addEventListener('click', () => remove.remove());
+            document.querySelector('#composer').appendChild(remove);
+        });
+        document.querySelector('[aria-label="Send"]').addEventListener('click', () => {
             const bubble = document.createElement('div');
             bubble.className = 'hatch-agent-bubble-bg';
             bubble.innerText = 'Image generated';
@@ -688,6 +695,20 @@ mod tests {
             .await.expect("page domain should enable");
         cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
             .await.expect("runtime domain should enable");
+
+        use base64::Engine as _;
+        let reference = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII=")
+            .expect("fixture PNG should decode");
+        begin_upload(&browser, "media-test", "ref-0", "image/png", reference.len() as u64)
+            .await.expect("reference upload should begin");
+        let encoded_reference = base64::engine::general_purpose::STANDARD.encode(&reference);
+        let written = write_upload_chunk(&browser, "media-test", "ref-0", 0, &encoded_reference)
+            .await.expect("reference chunk should write");
+        assert_eq!(written["complete"], true);
+        let attached = attach_upload(&browser, "media-test", "ref-0")
+            .await.expect("reference image should attach through Chromium file input");
+        assert_eq!(attached["attached"], true);
 
         let prepared = generate_image(&browser, "media-test", "a blue bird on a branch").await
             .expect("image generation flow should submit prompt and prepare the new attachment");
