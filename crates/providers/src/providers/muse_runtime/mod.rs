@@ -444,13 +444,18 @@ async fn verify_session(
 
     const INSPECT: &str = r#"(() => {
         const body = (document.body?.innerText || '').toLowerCase();
-        const login = /log in|sign in|create an account|登录|use another account/.test(body);
         const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
         const hydrated = !hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated';
         const composer = document.querySelector('textarea');
+        const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+        const loginForm = !!document.querySelector('input[type="email"],input[name*="email" i],form[action*="login" i]');
+        const loginAction = [...document.querySelectorAll('a,button,[role="button"]')].some(e =>
+            visible(e) && /^(log in|sign in|登录|use another account)$/.test(
+                (e.getAttribute('aria-label') || e.innerText || e.textContent || '').trim().toLowerCase()));
+        const login = !composer && (loginForm || loginAction || body.includes('create an account'));
         const connecting = body.includes('connecting...');
         const ready = document.readyState === 'complete' && !!composer && !composer.disabled && hydrated && !connecting;
-        return JSON.stringify({ready, login, connecting, hasComposer: !!composer, hydrated, url: location.origin + location.pathname});
+        return JSON.stringify({ready, login, connecting, hasComposer: !!composer, hydrated});
     })()"#;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
