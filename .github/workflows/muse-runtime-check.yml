@@ -31,6 +31,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Chrome for real CDP isolation test
         uses: browser-actions/setup-chrome@v1
+      - name: Diagnose headless Chrome startup
+        shell: bash
+        run: |
+          echo "uid=$(id -u)"
+          command -v google-chrome || command -v chromium || command -v chromium-browser
+          (google-chrome --version || chromium --version || chromium-browser --version)
       - name: Test Muse native helper and real Chromium isolation
         env:
           MUSE_REQUIRE_CHROMIUM_TEST: "1"
