@@ -142,6 +142,46 @@ fn refresh_session(params: &Value) -> Result<Value> {
     Ok(json!({"status":"authenticated","updated":true,"cookieCount":cookie_count}))
 }
 
+fn generate_image(params: &Value) -> Result<Value> {
+    let prompt = params["payload"]["prompt"].as_str()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
+        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
+        return Err(Error::http(409, "Muse 账号已停用或归属发生变化"));
+    }
+    let secret = &record["secret"];
+    let cookies = secret["cookies"].as_object()
+        .ok_or_else(|| Error::http(400, "Muse 账号缺少 Cookie 数据"))?;
+    if cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(Error::http(400, "Muse 账号缺少 hatch_sess"));
+    }
+    let expires = secret["cookies_exp"].as_object().cloned().unwrap_or_default();
+    const ACCOUNT_KEY: &str = "host-bound-account";
+    let runtime = sdk::native_call("muse.browser.v1", "runtime.check", json!({}))?;
+    if runtime["available"] != true {
+        return Err(Error::http(503, "未找到可用的 Chromium/Chrome Runtime"));
+    }
+    sdk::native_call("muse.browser.v1", "browser.start", json!({}))?;
+    sdk::native_call("muse.browser.v1", "context.ensure", json!({"account_key":ACCOUNT_KEY}))?;
+    sdk::native_call("muse.browser.v1", "context.set_cookies", json!({
+        "account_key":ACCOUNT_KEY,
+        "cookies":cookies,
+        "cookies_exp":expires
+    }))?;
+    let verified = sdk::native_call("muse.browser.v1", "session.verify", json!({"account_key":ACCOUNT_KEY}))?;
+    match verified["status"].as_str() {
+        Some("authenticated") => {}
+        Some("logged_out") => return Err(Error::http(401, "Muse Cookie 已失效，请重新登录后导入")),
+        _ => return Err(Error::http(503, "Muse 登录状态暂时无法确认；未发送图片生成请求")),
+    }
+    sdk::native_call("muse.browser.v1", "media.generate_image", json!({
+        "account_key":ACCOUNT_KEY,
+        "prompt":prompt
+    }))
+}
+
 fn handle(method: &str, params: Value) -> Result<Value> {
     match method {
         "init" => Ok(json!([metadata()])),
@@ -158,6 +198,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         // refresh action through the host's account refresh affordance instead.
         "token.expiring" => Ok(json!(false)),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
+        "admin.action" if params["action"] == "media.generate_image" => generate_image(&params),
         "admin.action" => {
             let operation = match params["action"].as_str() {
                 Some("runtime.check") => "runtime.check",
