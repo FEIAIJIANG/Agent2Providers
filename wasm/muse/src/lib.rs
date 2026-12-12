@@ -123,10 +123,10 @@ fn refresh_session(params: &Value) -> Result<Value> {
         return Err(Error::http(502, "Muse 轮换后的 Cookie 响应超出安全上限"));
     }
     let next = merge_rotated_cookies(&before, &rotated)?;
-    let next_cookies = next["cookies"].as_object()
-        .ok_or_else(|| Error::http(502, "Muse Runtime 未返回有效 Cookie"))?;
+    let cookie_count = next["cookies"].as_object()
+        .ok_or_else(|| Error::http(502, "Muse Runtime 未返回有效 Cookie"))?.len();
     if next == before {
-        return Ok(json!({"status":"authenticated","updated":false,"cookieCount":next_cookies.len()}));
+        return Ok(json!({"status":"authenticated","updated":false,"cookieCount":cookie_count}));
     }
     let public = account::view(&next);
     let saved = sdk::host("account.update", json!({
@@ -137,7 +137,7 @@ fn refresh_session(params: &Value) -> Result<Value> {
     if saved["updated"] != true {
         return Err(Error::http(409, "Muse 账号在 Cookie 更新期间发生变化；未覆盖其他操作"));
     }
-    Ok(json!({"status":"authenticated","updated":true,"cookieCount":next_cookies.len()}))
+    Ok(json!({"status":"authenticated","updated":true,"cookieCount":cookie_count}))
 }
 
 fn handle(method: &str, params: Value) -> Result<Value> {
