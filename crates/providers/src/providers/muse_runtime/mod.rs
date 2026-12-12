@@ -413,6 +413,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn real_chromium_keeps_two_account_cookie_jars_isolated() {
+        if find_chromium().is_none() {
+            assert!(std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
+                "CI requested a real Chromium test but no supported browser executable was found");
+            return;
+        }
+
+        let browser = Mutex::new(None);
+        start_browser(&browser).await.expect("real Chromium should start");
+        ensure_context(&browser, "account-a").await.expect("first BrowserContext should be created");
+        ensure_context(&browser, "account-b").await.expect("second BrowserContext should be created");
+        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a"}))
+            .await.expect("first account Cookie should be applied");
+        set_context_cookies(&browser, "account-b", &json!({"hatch_sess":"session-b"}))
+            .await.expect("second account Cookie should be applied");
+
+        let (port, first_id, second_id) = {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().expect("Chromium runtime should remain active");
+            (runtime.port, runtime.contexts["account-a"].clone(), runtime.contexts["account-b"].clone())
+        };
+        let first = cdp_command(port, "Storage.getCookies", json!({"browserContextId":first_id}))
+            .await.expect("first account Cookie jar should be readable");
+        let second = cdp_command(port, "Storage.getCookies", json!({"browserContextId":second_id}))
+            .await.expect("second account Cookie jar should be readable");
+        let first_value = first["cookies"].as_array().and_then(|items|
+            items.iter().find(|item| item["name"] == "hatch_sess"))
+            .and_then(|item| item["value"].as_str()).unwrap_or("");
+        let second_value = second["cookies"].as_array().and_then(|items|
+            items.iter().find(|item| item["name"] == "hatch_sess"))
+            .and_then(|item| item["value"].as_str()).unwrap_or("");
+        let isolated = first_value == "session-a" && second_value == "session-b";
+
+        let _ = dispose_context(&browser, "account-a").await;
+        let _ = dispose_context(&browser, "account-b").await;
+        let _ = stop_browser(&browser).await;
+
+        assert!(isolated, "Chromium BrowserContexts must not share Muse session Cookies");
+    }
+
     #[test]
     fn helper_advertises_only_allowlisted_runtime_operations() {
         let helpers = MuseRuntimeProvider::default().native_helpers();
