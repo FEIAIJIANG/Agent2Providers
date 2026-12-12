@@ -198,14 +198,10 @@ fn insert_cookie(output: &mut Map<String, Value>, name: &str, value: &str) -> Re
 pub(super) fn view(secret: &Value) -> Value {
     let cookies = secret.get("cookies").and_then(Value::as_object);
     let count = cookies.map(Map::len).unwrap_or(0);
-    let expiry = secret.get("cookies_exp").and_then(Value::as_object)
-        .and_then(|map| map.get(ESSENTIAL_COOKIE))
-        .and_then(Value::as_i64);
     json!({
         "name": secret.get("name").and_then(Value::as_str).unwrap_or("Muse 账号"),
         "uid": secret.get("uid").and_then(Value::as_str).unwrap_or(""),
         "cookieCount": count,
-        "expiresAt": expiry,
         "sessionStatus": secret.get("session_status").and_then(Value::as_str).unwrap_or("unknown"),
         "source": secret.get("source").and_then(Value::as_str).unwrap_or("unknown"),
     })
@@ -217,26 +213,34 @@ mod tests {
 
     #[test]
     fn parses_cookie_header_and_requires_hatch_session() {
-        let payload = decode_text("hatch_sess=abc123; theme=dark").expect("text decode");
-        let parsed = parse_payload(payload, "manual").expect("cookie parse");
-        assert_eq!(parsed.cookies.get("hatch_sess").and_then(Value::as_str), Some("abc123"));
+        let payload = decode_text("hatch_sess=abc123; theme=dark");
+        assert!(payload.is_ok());
+        let parsed = payload.and_then(|value| parse_payload(value, "manual"));
+        assert!(parsed.is_ok());
+        if let Ok(parsed) = parsed {
+            assert_eq!(parsed.cookies.get("hatch_sess").and_then(Value::as_str), Some("abc123"));
+        }
         assert!(parse_payload(json!({"cookie":"other=value"}), "manual").is_err());
     }
 
     #[test]
     fn accepts_cookie_object_and_redacts_values_from_public_view() {
         let payload = json!({"name":"test","cookies":{"hatch_sess":"secret-cookie","theme":"dark"}});
-        let parsed = parse_payload(payload, "manual").expect("cookie parse");
-        let secret = json!({"name":parsed.name,"cookies":parsed.cookies,"cookies_exp":parsed.cookies_exp,"source":parsed.source});
-        let public = view(&secret);
-        assert_eq!(public["cookieCount"], 2);
-        assert!(!public.to_string().contains("secret-cookie"));
+        let parsed = parse_payload(payload, "manual");
+        assert!(parsed.is_ok());
+        if let Ok(parsed) = parsed {
+            let secret = json!({"name":parsed.name,"cookies":parsed.cookies,"cookies_exp":parsed.cookies_exp,"source":parsed.source});
+            let public = view(&secret);
+            assert_eq!(public["cookieCount"], 2);
+            assert!(!public.to_string().contains("secret-cookie"));
+        }
     }
 
     #[test]
     fn set_cookie_attributes_are_not_imported_as_request_cookies() {
         let mut cookies = Map::new();
-        parse_cookie_header("hatch_sess=abc; Path=/; HttpOnly; Secure", &mut cookies).expect("parse");
+        let result = parse_cookie_header("hatch_sess=abc; Path=/; HttpOnly; Secure", &mut cookies);
+        assert!(result.is_ok());
         assert_eq!(cookies.len(), 1);
     }
 }
