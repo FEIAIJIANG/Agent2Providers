@@ -282,8 +282,7 @@ async fn image_sources(
         (runtime.port, target)
     };
     let expression = r#"JSON.stringify((() => {
-        const roots = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"],div[class*="hatch-agent-bubble-bg"]')]
-            .filter(node => !node.closest('form,[class*="chat-user-bubble"],[class*="group/msg"]'));
+        const roots = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
         const sources = [];
         for (const root of roots) for (const image of root.querySelectorAll('img')) {
             const src = image.currentSrc || image.src || '';
@@ -369,8 +368,7 @@ async fn wait_for_new_image(
     let baseline = serde_json::to_string(baseline).map_err(|_| "图片来源列表编码失败".to_string())?;
     let expression = format!(r#"JSON.stringify((() => {{
         const baseline = {baseline};
-        const roots = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"],div[class*="hatch-agent-bubble-bg"]')]
-            .filter(node => !node.closest('form,[class*="chat-user-bubble"],[class*="group/msg"]'));
+        const roots = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
         const images = roots.flatMap(root => [...root.querySelectorAll('img')]);
         const ready = images.some(image => {{
             const src = image.currentSrc || image.src || '';
@@ -449,12 +447,9 @@ pub(super) async fn prepare_latest_image(
     let media_id = format!("muse-media-{}", NEXT_MEDIA_ID.fetch_add(1, Ordering::Relaxed));
     let expression = format!(r#" (async () => {{
         const mediaId = {};
-        const attachments = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]')]
-            .filter(node => !node.closest('form,[class*="chat-user-bubble"],[class*="group/msg"]'));
-        const images = attachments.flatMap(node => [...node.querySelectorAll('img')]);
         const assistants = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
-        const fallback = assistants.flatMap(node => [...node.querySelectorAll('img')]);
-        const image = images[images.length - 1] || fallback[fallback.length - 1];
+        const images = assistants.flatMap(node => [...node.querySelectorAll('img')]);
+        const image = images[images.length - 1];
         if (!image) return JSON.stringify({{ok:false,reason:'image_not_found'}});
         const src = image.currentSrc || image.src || '';
         let safeSource = src.startsWith('blob:');
