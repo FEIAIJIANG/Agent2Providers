@@ -75,7 +75,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
                 let cookies = params["payload"]["cookies"].as_object()
                     .ok_or_else(|| Error::new("缺少 Muse Cookie 对象"))?;
-                json!({ "account_key": account_key, "cookies": cookies })
+                let expires = params["payload"]["cookies_exp"].as_object()
+                    .cloned().unwrap_or_default();
+                json!({ "account_key": account_key, "cookies": cookies, "expires": expires })
             } else if params["payload"].is_null() || params["payload"] == json!({}) {
                 json!({})
             } else {
