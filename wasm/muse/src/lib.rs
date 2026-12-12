@@ -64,9 +64,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("context.ensure") => "context.ensure",
                 Some("context.dispose") => "context.dispose",
                 Some("context.set_cookies") => "context.set_cookies",
+                Some("session.verify") => "session.verify",
                 _ => return Err(Error::unsupported()),
             };
-            let payload = if operation == "context.ensure" || operation == "context.dispose" {
+            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
                 json!({"account_key":key})
@@ -88,7 +89,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "images.capabilities" => Ok(json!({
             "generation": false,
             "editing": false,
-            "reason": "Muse Chromium/CDP runtime 尚未接入"
+            "reason": "Muse 页面会话验证已接入；聊天与图片生成仍在开发"
         })),
         _ => Err(Error::unsupported()),
     }
