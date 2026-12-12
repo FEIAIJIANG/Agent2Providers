@@ -136,7 +136,8 @@ Runtime 必须做到：
 | Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
 | Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928806039） |
 | 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 已实现代码；真实浏览器隔离验收待完成 |
-| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 已实现代码；端到端待验收，尚未自动绑定宿主账号 |\n| 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
+| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 已实现代码；端到端待验收，尚未自动绑定宿主账号 |
+| 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
 | Videos / 状态 / 取消 / 取片 | 新增 `provider.media-tasks.v1` | 宿主协议阻塞 |
