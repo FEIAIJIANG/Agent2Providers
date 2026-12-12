@@ -32,6 +32,7 @@ const OP_SESSION_VERIFY: &str = "session.verify";
 const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
 const OP_CHAT_SEND: &str = "chat.send";
 const OP_MEDIA_GENERATE_IMAGE: &str = "media.generate_image";
+const OP_MEDIA_GENERATE_VIDEO: &str = "media.generate_video";
 const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
 const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
 const OP_MEDIA_CLEAR: &str = "media.clear";
@@ -817,6 +818,19 @@ impl Provider for MuseRuntimeProvider {
                     let prompt = fields.get("prompt").and_then(Value::as_str)
                         .ok_or_else(|| "图片提示词必须是文本".to_string())?;
                     media::generate_image(&self.browser, key, prompt).await
+                }
+                OP_MEDIA_GENERATE_VIDEO => {
+                    let fields = payload.as_object().ok_or_else(|| "视频生成参数无效".to_string())?;
+                    if fields.len() != 4 { return Err("视频生成只接受宿主账号、提示词、时长和宽高比".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let prompt = fields.get("prompt").and_then(Value::as_str)
+                        .ok_or_else(|| "视频提示词必须是文本".to_string())?;
+                    let duration = fields.get("duration_seconds").and_then(Value::as_u64)
+                        .ok_or_else(|| "视频时长无效".to_string())?;
+                    let aspect = fields.get("aspect_ratio").and_then(Value::as_str)
+                        .ok_or_else(|| "视频宽高比无效".to_string())?;
+                    media::generate_video(&self.browser, key, prompt, duration, aspect).await
                 }
                 OP_MEDIA_PREPARE_IMAGE => {
                     let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
