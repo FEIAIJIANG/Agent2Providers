@@ -149,6 +149,62 @@ fn refresh_session(params: &Value) -> Result<Value> {
     Ok(json!({"status":"authenticated","updated":true,"cookieCount":cookie_count}))
 }
 
+
+/// Read-only Muse session verification for account management. It deliberately
+/// does not fetch or rotate cookies; it only records the observed session state
+/// with a compare-and-swap update so a concurrent credential import wins.
+fn check_session(params: &Value) -> Result<Value> {
+    let account_key = params["payload"]["account_key"].as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("host-bound-account");
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
+        return Err(Error::http(409, "Muse 账号已停用或归属发生变化"));
+    }
+    let before = record["secret"].clone();
+    let cookies = before["cookies"].as_object()
+        .ok_or_else(|| Error::http(400, "Muse 账号缺少 Cookie 数据"))?;
+    if cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(Error::http(400, "Muse 账号缺少 hatch_sess"));
+    }
+    let expires = before["cookies_exp"].as_object().cloned().unwrap_or_default();
+
+    let runtime = sdk::native_call("muse.browser.v1", "runtime.check", json!({}))?;
+    if runtime["available"] != true {
+        return Err(Error::http(503, "未找到可用的 Chromium/Chrome Runtime"));
+    }
+    sdk::native_call("muse.browser.v1", "browser.start", json!({}))?;
+    sdk::native_call("muse.browser.v1", "context.ensure", json!({"account_key":account_key}))?;
+    sdk::native_call("muse.browser.v1", "context.set_cookies", json!({
+        "account_key":account_key,"cookies":cookies,"cookies_exp":expires
+    }))?;
+    let verified = sdk::native_call("muse.browser.v1", "session.verify", json!({"account_key":account_key}))?;
+    let status = match verified["status"].as_str() {
+        Some("authenticated") => "verified",
+        Some("logged_out") => "logged_out",
+        _ => "indeterminate",
+    };
+    let mut next = before.clone();
+    next["session_status"] = json!(status);
+    if next != before {
+        let saved = sdk::host("account.update", json!({
+            "expect":before,
+            "secret":next,
+            "public":account::view(&next)
+        }))?;
+        if saved["updated"] != true {
+            return Err(Error::http(409, "Muse 账号在状态检查期间发生变化；未覆盖其他操作"));
+        }
+    }
+    Ok(json!({
+        "status":status,
+        "cookieCount":cookies.len(),
+        "runtime":"available",
+        "updated":next != before
+    }))
+}
+
 fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value> {
     use base64::Engine as _;
 
@@ -430,6 +486,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         // refresh action through the host's account refresh affordance instead.
         "token.expiring" => Ok(json!(false)),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
+        "admin.action" if params["action"] == "session.check" => check_session(&params),
         "admin.action" if params["action"] == "media.generate_image" => generate_image(&params),
         "admin.action" => {
             let operation = match params["action"].as_str() {
