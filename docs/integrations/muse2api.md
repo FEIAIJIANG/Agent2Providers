@@ -22,6 +22,16 @@ Agent2API 的 `docs/provider-plugins.md` 与本仓库 `docs/writing-provider-plu
 2. **受控原生浏览器辅助能力**：管理 Chromium、CDP、BrowserContext、Cookie 注入、网页操作和媒体下载。
 3. **Agent2API 宿主任务与资源接口**：持久化视频任务状态、取消任务、保存并分块交付媒体结果。
 
+### 1.1 已核实的原生辅助程序调用契约
+
+当前宿主代码与 SDK 已有这条调用链，不需要另造 IPC 协议：
+- Muse WASM 的 `wasm.json` 声明 `requires: ["native.helpers.v1"]`，并通过 `helpers` 字段声明 `muse.browser.v1`。
+- 原生辅助执行体是实现 `agent2api-provider-sdk::Provider` 的独立进程 Provider；通过 `native_helpers()` 声明 helper ID 和 operation 白名单，再由 `native_call()` 执行具体操作。
+- 宿主先核对调用方包摘要，再要求用户明确授权；授权记录固定辅助包版本、摘要和获准 operation。任一包内容或版本变化都需要重新授权。
+- 每次调用还会核对 helper 的实时声明和 operation 白名单；单次请求/响应受 256 KiB 限制，不能在这里传输图片或视频字节。
+
+实施决定：浏览器执行体先作为现有原生 Provider 包中的独立 `muse-runtime` Provider 加入，避免新增第二套原生包分发与跨平台构建流程。它只提供 `muse.browser.v1`，不提供聊天、账号登录或模型能力；Muse WASM 仍是唯一面向用户的 Muse Provider。后续若 UI 暴露内部 helper Provider 造成混淆，再将 helper-only 包隐藏能力作为宿主改动单独处理。
+
 不把 Python FastAPI 服务作为运行时依赖，也不把 Chromium 塞进 WASM。
 
 ## 2. Muse 源码事实
