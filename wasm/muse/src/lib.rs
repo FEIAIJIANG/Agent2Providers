@@ -8,6 +8,7 @@
 mod account;
 mod account_admin;
 mod chat;
+mod media_admin;
 mod tasks;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
@@ -466,6 +467,12 @@ fn generate_image_prompt(prompt: &str, references: &[Value]) -> Result<Value> {
         }
     };
     let image = materialize_image_resource(ACCOUNT_KEY, &generated)?;
+    let _history_saved = media_admin::record(
+        prompt,
+        if references.is_empty() { "generation" } else { "editing" },
+        generated["mime"].as_str().unwrap_or(""),
+        generated["size"].as_u64().unwrap_or(0),
+    );
     Ok(sdk::images::response(vec![image], json!({})))
 }
 
@@ -517,6 +524,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "tasks.run" => tasks::run(&params),
         "admin.action" if params["action"] == "account.summary" => account_admin::summary(),
         "admin.action" if params["action"] == "account.rename" => account_admin::rename(&params),
+        "admin.action" if params["action"] == "media.history.list" => media_admin::list(),
+        "admin.action" if params["action"] == "media.history.clear" => media_admin::clear(),
         "admin.action" if params["action"] == "runtime.diagnostics" => check_runtime(&params),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" if params["action"] == "session.check" => check_session(&params),
