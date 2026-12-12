@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成。Phase 1 已实现 WASM Cookie 导入、Native Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/清理/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回流程。Muse Provider 现已声明显式账号刷新能力（`refresh=true`），并接入 `token.refresh`；未知 Cookie 过期时间不触发后台猜测式刷新。WASM 单元测试与 wasm32 编译通过（run 48937167189）；Native helper 的真实 Chrome/CDP、Cookie 读取和完整 Provider 编译通过（run 48937163190）；Agent2API Cookie 读取账号绑定定向测试通过（run 48936667387）。Agent2API Ubuntu/Windows 服务端测试已通过，macOS 仍在运行（run 48936667391）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频仍未完成。
+状态：已实现 WASM Cookie 导入、受控 Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回。新增 `tasks.v1` 管理面板入口：手动检查 Muse 登录状态、手动刷新 Cookie 会话，两项默认不自动执行；WASM/wasm32 管理任务检查通过（run 48944811040）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频能力仍受真实账号端到端验收和视频任务协议限制。当前阶段优先完善管理功能，跨平台打包与交付暂不纳入目标。
 
 工作分支：`feat/muse-native-provider`
 
