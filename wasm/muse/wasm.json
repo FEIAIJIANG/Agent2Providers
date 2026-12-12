@@ -6,7 +6,8 @@
     "provider.media-assets.v1",
     "images.v1",
     "resources.v1",
-    "tasks.v1"
+    "tasks.v1",
+    "provider.media-tasks.v1"
   ],
   "origins": [],
   "memory_mib": 64,
