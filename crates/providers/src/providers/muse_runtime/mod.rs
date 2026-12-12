@@ -4,6 +4,7 @@
 //! 暴露严格受限的本机 Chromium Runtime 操作。
 
 mod chat;
+mod media;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +30,9 @@ const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
 const OP_SESSION_VERIFY: &str = "session.verify";
 const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
 const OP_CHAT_SEND: &str = "chat.send";
+const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
+const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
+const OP_MEDIA_CLEAR: &str = "media.clear";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -46,6 +50,7 @@ struct BrowserContext {
     id: String,
     proxy_server: Option<String>,
     target_id: Option<String>,
+    media: Option<media::MediaHandle>,
 }
 
 impl BrowserRuntime {
@@ -335,7 +340,7 @@ async fn ensure_context(
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
     runtime.contexts.insert(account_key.to_string(), BrowserContext {
-        id, proxy_server, target_id: None,
+        id, proxy_server, target_id: None, media: None,
     });
     Ok(json!({"ready":true,"reused":false}))
 }
@@ -570,7 +575,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR],
         })]
     }
 
@@ -619,6 +624,35 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
+                }
+                OP_MEDIA_PREPARE_IMAGE => {
+                    let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
+                    if fields.len() != 1 { return Err("图片资源准备只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    media::prepare_latest_image(&self.browser, key).await
+                }
+                OP_MEDIA_READ_CHUNK => {
+                    let fields = payload.as_object().ok_or_else(|| "媒体分块参数无效".to_string())?;
+                    if fields.len() != 4 { return Err("媒体分块只接受账号、句柄、偏移和长度".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let id = fields.get("media_id").and_then(Value::as_str)
+                        .ok_or_else(|| "媒体句柄无效".to_string())?;
+                    let offset = fields.get("offset").and_then(Value::as_u64)
+                        .ok_or_else(|| "媒体偏移无效".to_string())?;
+                    let length = fields.get("length").and_then(Value::as_u64)
+                        .ok_or_else(|| "媒体分块长度无效".to_string())?;
+                    media::read_chunk(&self.browser, key, id, offset, length).await
+                }
+                OP_MEDIA_CLEAR => {
+                    let fields = payload.as_object().ok_or_else(|| "媒体清理参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("媒体清理只接受账号和句柄".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let id = fields.get("media_id").and_then(Value::as_str)
+                        .ok_or_else(|| "媒体句柄无效".to_string())?;
+                    media::clear(&self.browser, key, id).await
                 }
                 OP_CHAT_SEND => {
                     let fields = payload.as_object().ok_or_else(|| "聊天参数无效".to_string())?;
