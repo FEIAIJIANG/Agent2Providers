@@ -129,6 +129,6 @@ mod tests {
     fn history_prompt_preview_is_bounded_by_characters() {
         let mut history = Vec::new();
         append_record(&mut history, 1, &"界".repeat(500), "editing", "image/webp", 4096);
-        assert_eq!(history[0]["prompt_preview"].as_str().map(str::chars).map(Iterator::count), Some(MAX_PREVIEW_CHARS));
+        assert_eq!(history[0]["prompt_preview"].as_str().map(|value| value.chars().count()), Some(MAX_PREVIEW_CHARS));
     }
 }
