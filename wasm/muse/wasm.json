@@ -2,7 +2,9 @@
   "abi": 1,
   "verified": false,
   "requires": [
-    "native.helpers.v1"
+    "native.helpers.v1",
+    "images.v1",
+    "resources.v1"
   ],
   "origins": [],
   "memory_mib": 64,
