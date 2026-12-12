@@ -41,10 +41,10 @@ jobs:
           profile="$(mktemp -d)"
           "$browser" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
             --disable-background-networking --disable-extensions --disable-sync --disable-component-update \
-            --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
+            --disable-dev-shm-usage --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
             "--user-data-dir=$profile" about:blank >"$profile/chrome.log" 2>&1 &
           chrome_pid=$!
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 150); do
             if [ -s "$profile/DevToolsActivePort" ]; then
               pkill -f -- "--user-data-dir=$profile" || true
               kill "$chrome_pid" || true
@@ -59,7 +59,7 @@ jobs:
               rm -rf "$profile"
               exit 1
             fi
-            sleep 0.1
+            sleep 0.2
           done
           cat "$profile/chrome.log"
           pkill -f -- "--user-data-dir=$profile" || true
