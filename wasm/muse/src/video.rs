@@ -154,7 +154,6 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
         let mut offset = 0u64;
         while offset < size {
             if canceled(task_id)? {
-                let _ = advance(&get_task(task_id)?, "canceled", None, None);
                 return Err(Error::http(409, "视频任务已取消；已丢弃未完成的输出"));
             }
             let length = CHUNK_BYTES.min(size - offset);
@@ -187,10 +186,17 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
         Ok(resource_id)
     })();
 
-    if result.is_err() {
+    if let Err(error) = &result {
+        if let Ok(latest) = get_task(task_id) {
+            if latest["status"] == "processing" {
+                let _ = advance(&latest, "failed", Some("video_persist_failed"), Some(&error.to_string()));
+            } else if latest["status"] == "cancel_pending" {
+                let _ = advance(&latest, "canceled", None, None);
+            }
+        }
         if let Some(resource_id) = created_resource {
-            // If the task was already moved to canceled/failed, deleting the
-            // partial asset preserves that terminal audit state.
+            // Mark the task terminal before deleting the partial asset so the
+            // asset store preserves the more useful failure/cancellation reason.
             let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
         }
     }
