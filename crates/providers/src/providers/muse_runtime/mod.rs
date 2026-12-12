@@ -401,10 +401,25 @@ mod tests {
     }
 
     #[test]
+    fn cookie_injection_requires_hatch_session_and_rejects_controls() {
+        let missing = validate_cookie_map(&json!({"theme":"dark"}));
+        assert!(missing.is_err());
+        let invalid = validate_cookie_map(&json!({"hatch_sess":"session\\nforged"}));
+        assert!(invalid.is_err());
+        let valid = validate_cookie_map(&json!({"hatch_sess":"secret-value","theme":"dark"}));
+        assert!(valid.is_ok());
+        if let Ok(cookies) = valid {
+            assert_eq!(cookies.len(), 2);
+            assert_eq!(cookies[0]["url"], "https://muse.ai/");
+            assert!(!cookies.to_string().contains("public-cookie-output"));
+        }
+    }
+
+    #[test]
     fn helper_advertises_only_allowlisted_runtime_operations() {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES]));
     }
 }
