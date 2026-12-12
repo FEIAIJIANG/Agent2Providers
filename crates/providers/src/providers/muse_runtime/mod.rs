@@ -471,7 +471,7 @@ async fn verify_session(
                 "connecting":false
             })),
         };
-        let raw = evaluated["result"]["result"]["value"].as_str().unwrap_or("{}");
+        let raw = evaluated["result"]["value"].as_str().unwrap_or("{}");
         let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         if state["ready"].as_bool() == Some(true) {
             return Ok(json!({"status":"authenticated","authenticated":true,"pageReady":true}));
@@ -713,7 +713,7 @@ mod tests {
         let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
             "expression":"document.readyState", "returnByValue":true
         })).await.expect("target-scoped Runtime.evaluate should work");
-        assert_eq!(evaluated["result"]["result"]["value"], "complete");
+        assert_eq!(evaluated["result"]["value"], "complete");
 
         let first = cdp_command(port, "Storage.getCookies", json!({"browserContextId":first_id}))
             .await.expect("first account Cookie jar should be readable");
