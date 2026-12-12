@@ -24,6 +24,7 @@ const OP_BROWSER_START: &str = "browser.start";
 const OP_BROWSER_STOP: &str = "browser.stop";
 const OP_CONTEXT_ENSURE: &str = "context.ensure";
 const OP_CONTEXT_DISPOSE: &str = "context.dispose";
+const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -226,6 +227,53 @@ async fn ensure_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
     Ok(json!({"ready":true,"reused":false}))
 }
 
+
+fn validate_cookie_map(value: &Value) -> Result<Vec<Value>, String> {
+    let map = value.as_object().ok_or_else(|| "Cookie 必须是名称和值组成的对象".to_string())?;
+    if map.is_empty() || map.len() > 128 { return Err("Cookie 数量超出允许范围".to_string()); }
+    let mut cookies = Vec::with_capacity(map.len());
+    let mut has_session = false;
+    for (name, raw) in map {
+        let value = raw.as_str().ok_or_else(|| "Cookie 值必须是字符串".to_string())?;
+        let valid_name = !name.is_empty() && name.len() <= 256
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_name || value.is_empty() || value.len() > 16 * 1024
+            || value.bytes().any(|b| b.is_ascii_control() || b == b';') {
+            return Err("Cookie 名称或值不符合安全限制".to_string());
+        }
+        if name == "hatch_sess" { has_session = true; }
+        cookies.push(json!({
+            "name": name,
+            "value": value,
+            "url": "https://muse.ai/",
+            "secure": true,
+            "httpOnly": true
+        }));
+    }
+    if !has_session { return Err("Cookie 缺少必需的 hatch_sess".to_string()); }
+    Ok(cookies)
+}
+
+async fn set_context_cookies(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    cookie_value: &Value,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let cookies = validate_cookie_map(cookie_value)?;
+    let count = cookies.len();
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+    let context_id = runtime.contexts.get(account_key)
+        .ok_or_else(|| "请先为该账号创建独立 BrowserContext".to_string())?.clone();
+    cdp_command(runtime.port, "Storage.setCookies", json!({
+        "cookies": cookies,
+        "browserContextId": context_id
+    })).await?;
+    Ok(json!({ "applied": true, "cookieCount": count }))
+}
+
 async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let mut slot = browser.lock().await;
@@ -254,7 +302,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES],
         })]
     }
 
@@ -292,6 +340,14 @@ impl Provider for MuseRuntimeProvider {
                         .ok_or_else(|| "账号标识参数无效".to_string())?;
                     if operation == OP_CONTEXT_ENSURE { ensure_context(&self.browser, key).await }
                     else { dispose_context(&self.browser, key).await }
+                }
+                OP_CONTEXT_SET_COOKIES => {
+                    let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("Cookie 操作只接受 account_key 和 cookies".to_string()); }
+                    let key = fields.get("account_key").and_then(Value::as_str)
+                        .ok_or_else(|| "账号标识参数无效".to_string())?;
+                    let cookies = fields.get("cookies").ok_or_else(|| "缺少 Cookie".to_string())?;
+                    set_context_cookies(&self.browser, key, cookies).await
                 }
                 _ => Err(format!("不支持的 Muse Runtime 操作：{operation}")),
             }
