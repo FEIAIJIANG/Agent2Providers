@@ -124,11 +124,12 @@ pub fn run(params: &Value) -> Result<Value> {
             let result = super::media_admin::clear_assets()?;
             let deleted = result["deleted"].as_u64().unwrap_or(0);
             let removed = result["history_entries_removed"].as_u64().unwrap_or(0);
-            Ok(tasks::result(true, if result["truncated"] == true {
-                &format!("本次已删除 {deleted} 个媒体文件，并清理 {removed} 条对应历史记录；达到单次 1,000 个文件上限，仍有剩余文件，请再次运行。")
+            let message = if result["truncated"] == true {
+                format!("本次已删除 {deleted} 个媒体文件，并清理 {removed} 条对应历史记录；达到单次 1,000 个文件上限，仍有剩余文件，请再次运行。")
             } else {
-                &format!("已删除 {deleted} 个 Muse 持久化媒体文件，并清理 {removed} 条对应历史记录。")
-            }))
+                format!("已删除 {deleted} 个 Muse 持久化媒体文件，并清理 {removed} 条对应历史记录。")
+            };
+            Ok(tasks::result(true, &message))
         }
         SESSION_REFRESH => {
             let result = super::refresh_session(params)?;
