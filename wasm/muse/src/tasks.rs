@@ -100,7 +100,7 @@ pub fn run(params: &Value) -> Result<Value> {
             let preview = result["latest"]["prompt_preview"].as_str().unwrap_or("暂无记录");
             let mime = result["latest"]["mime"].as_str().unwrap_or("未知格式");
             let bytes = result["latest"]["size_bytes"].as_u64().unwrap_or(0);
-            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}。此处保存的是提示词摘要与结果元数据，不保存图片文件本身。")))
+            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}。图片文件保存在宿主持久化媒体库；历史同时返回资源 ID、格式和文件元数据。")))
         }
         MEDIA_HISTORY_CLEAR => {
             let result = super::media_admin::clear()?;
