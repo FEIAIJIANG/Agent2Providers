@@ -178,7 +178,7 @@ Runtime 必须做到：
 
 当前开发优先级已调整为管理能力，不以跨平台安装包和发布交付为阶段目标。
 
-Muse Provider 新增 `tasks.v1` 维护任务声明：
+Muse Provider 现提供两个受宿主账号上下文约束的管理动作：`account.summary` 返回当前账号启用状态、脱敏账号投影和 hatch_sess 是否存在（不返回 Cookie 值）；`account.rename` 只重命名当前 Muse 账号，并使用账号锁与 `account.update` CAS 同步写入 secret/public。名称限制为 1–64 个可见字符。该动作不提供跨账号枚举或批量修改；批量启停仍由 Agent2API 通用账号管理界面负责，避免 WASM 插件绕过宿主账号选择边界。\n\nMuse Provider 新增 `tasks.v1` 维护任务声明：
 - `检查 Muse 浏览器运行环境`：只读检查 Chromium 是否可发现、浏览器进程是否运行、当前账号是否已有隔离上下文、账号代理模式（proxy/direct/not_configured；不泄露代理地址/凭据），以及临时上传/媒体句柄是否残留。
 - `刷新 Muse Cookie 会话`：同样出现在插件管理面板，可手动刷新并 CAS 写回 Muse 实际返回的 Cookie。
 - 两项任务默认关闭自动执行，用户可以手动点「立即执行」；也可以自行启用每日维护。
