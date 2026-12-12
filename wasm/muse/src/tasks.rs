@@ -96,11 +96,12 @@ pub fn run(params: &Value) -> Result<Value> {
         MEDIA_HISTORY => {
             let result = super::media_admin::summary()?;
             let count = result["count"].as_u64().unwrap_or(0);
+            let asset_count = result["asset_count"].as_u64().unwrap_or(0);
             let latest = result["latest"]["created_at"].as_i64().unwrap_or(0);
             let preview = result["latest"]["prompt_preview"].as_str().unwrap_or("暂无记录");
             let mime = result["latest"]["mime"].as_str().unwrap_or("未知格式");
             let bytes = result["latest"]["size_bytes"].as_u64().unwrap_or(0);
-            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}。图片文件保存在宿主持久化媒体库；历史同时返回资源 ID、格式和文件元数据。")))
+            Ok(tasks::result(true, &format!("Muse 图片生成历史：共 {count} 条（最多保留 50 条）；宿主持久化媒体文件：{asset_count} 个；最近记录时间戳：{latest}；格式：{mime}；大小：{bytes} 字节；提示词摘要：{preview}。")))
         }
         MEDIA_HISTORY_CLEAR => {
             let result = super::media_admin::clear()?;
