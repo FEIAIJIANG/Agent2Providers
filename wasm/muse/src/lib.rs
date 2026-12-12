@@ -290,7 +290,24 @@ fn images_generate(params: &Value) -> Result<Value> {
     if body["n"].as_u64().is_some_and(|count| count != 1) {
         return Err(Error::http(400, "Muse 图片生成当前每次只支持 n=1"));
     }
-    let mut result = generate_image_prompt(prompt)?;
+    if body["background"].as_str().is_some_and(|value| value != "auto")
+        || body["moderation"].as_str().is_some_and(|value| value != "auto")
+        || body["output_format"].as_str().is_some_and(|value| value != "png")
+        || !body["output_compression"].is_null()
+    {
+        return Err(Error::http(400, "Muse 图片通道暂只支持默认背景/审核与 PNG 原始输出"));
+    }
+    let mut expanded_prompt = prompt.to_string();
+    if let Some(size) = body["size"].as_str().filter(|value| *value != "auto") {
+        expanded_prompt.push_str(&format!("\nRequested image dimensions: {size}."));
+    }
+    if let Some(quality) = body["quality"].as_str().filter(|value| *value != "auto") {
+        expanded_prompt.push_str(&format!("\nRequested rendering quality: {quality}."));
+    }
+    if let Some(style) = body["style"].as_str() {
+        expanded_prompt.push_str(&format!("\nRequested visual style: {style}."));
+    }
+    let mut result = generate_image_prompt(&expanded_prompt)?;
     if let Some(model) = body["model"].as_str() {
         result["model"] = json!(model);
     }
