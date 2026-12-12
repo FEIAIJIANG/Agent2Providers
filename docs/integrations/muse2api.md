@@ -56,41 +56,43 @@ Muse2API 是网页自动化服务，而非普通 HTTP 反代：
 - 图片生成 / 编辑支持参考素材。
 - 视频是异步任务：提交、轮询、取回内容；Muse 还提供任务结果下载路由。
 
-## 3. 浏览器 Runtime 的实现选择与宿主阻塞
+## 3. 浏览器 Runtime 与现有宿主能力
 
-**最新源码核对后的重要修正：目前不能直接把 `native.helpers.v1` 当作已向第三方 Muse 插件开放的接口。**
+**重要修正：Agent2API 已实现 `native.helpers.v1`，第三方 WASM Provider 可以通过现有受控桥接调用独立原生 Provider Helper。** 不需要重新设计一套通用 helper IPC。
 
-已核实的事实：
-- Agent2Providers 的 `crates/providers` 是旧式独立原生 Provider 进程包，使用 `agent2api-provider-sdk` 的 `Provider` trait 和 stdin/stdout JSON-RPC；它不是 WASM 插件可调用的 Native Helper 服务。
-- 该 SDK 的 `PluginCtx` 暴露账号、代理、设置和台账回调，但 `Provider` trait / SDK 当前没有 `native_helpers()` 或 `native_call()` 这样的 helper 注册与调用入口。
-- Agent2API 的第三方 Provider 插件指南将 Provider 定义为 `wasm32-unknown-unknown` 沙箱包，并明确将部分本机凭据、Cookie 文件和官方 CLI 桥接能力列为官方保留能力。不能仅凭文档里出现 Native Helper 概念，就推断社区插件已获准使用。
-- 因此，单独在 `crates/providers` 增加一个 `muse-runtime` 原生 Provider，并不能让 `wasm/muse` 自动调用它；这样做会制造两个无法互通的插件入口。
+已核实的调用契约：
+- WASM manifest 声明 `requires: ["native.helpers.v1"]` 和固定 `helpers` ID。
+- 原生 Provider SDK 的 `Provider::native_helpers()` 声明 helper ID 与 operation 白名单。
+- `Provider::native_call()` 实现固定操作。
+- Agent2API 宿主在显式用户授权后，按 caller/helper 包版本和 digest 绑定 grant，并在每次调用时复核 operation 白名单。
+- `native.call` 是有界 JSON RPC，当前请求/响应限制为 256 KiB；不能用于传输视频或大图片字节。
 
-### 必须先补齐的宿主契约
+因此，浏览器执行体可以直接作为 Agent2Providers 原生 Provider 包中的 helper-only Provider 实现，Muse WASM 是唯一面向用户的 Muse API Provider。无需新增孤立的、WASM 无法调用的原生进程。
 
-正确路径是先为 Agent2API 增加一项**明确向第三方开放、可用户授权的受限 Native Helper 宿主能力**，再实现 Muse Runtime。建议能力名暂定 `native.helpers.v1`，helper ID 固定为 `muse.browser.v1`。
+**当前真正的缺口：**
+- 宿主不会自动把 Muse 当前账号的 Cookie、secret 或代理注入 helper；首版由 Muse WASM 在当前账号上下文中传递最小必要 payload。后续可考虑 opaque account/egress handles。
+- helper 必须自己实现 Chromium 发现/启动、BrowserContext 生命周期、CDP 会话和资源清理。
+- 大媒体需要宿主资源句柄/分块读取，不能塞进 256 KiB JSON。
+- 视频需要 Provider 级持久化异步任务契约；现有周期任务和 MonkeyCode managed task 不能替代。
 
-宿主能力的最低要求：
-- WASM 清单声明固定 helper ID；宿主安装/启用时显示权限说明，由用户明确授权。
-- helper 绑定包 ID、版本、内容 digest 与允许的调用方 provider，不能被其他插件借用。
-- 只允许结构化 operation：检测浏览器、启动/停止运行时、创建/销毁账号 BrowserContext、执行固定 Muse 页面流程、读取任务状态、取消任务、分块读取媒体。
-- 不提供 shell、任意文件路径、任意 JavaScript、任意 URL 或任意进程启动接口。
-- 宿主向 helper 提供最小化的账号 secret 与已解析代理；helper 不得自行枚举其他 provider 的账号。
-- 账号上下文、Cookie jar、下载目录、代理出口严格隔离；代理失败必须失败关闭。
-- 支持取消、超时、并发限制、崩溃回收、日志脱敏和宿主重启后的资源清理。
-- 大文件走宿主资源句柄/分块接口，不能依赖一次 JSON helper 调用承载媒体字节。
+Helper ID 固定为 `muse.browser.v1`。首期只开放 `runtime.check`、`browser.start`、`context.open`、`context.close` 等严格 schema 操作；禁止任意 shell、任意 CDP、`page.evaluate`、任意路径或任意 URL。
 
-在宿主能力正式开放前，**不实现一个无法被 WASM 调用的孤立原生进程，也不把 Muse 降级为普通 HTTP Provider**。先提交宿主协议提案和测试要求；待宿主 API 可用后，再在本仓库实现 helper 与 WASM 适配。
+账号安全要求：
+- 每个 Muse 账号独立 BrowserContext、Cookie/storage、下载目录和代理出口；
+- 代理失败必须失败关闭，不能静默直连；
+- 不得跨账号复用上下文；
+- 只写回真实观察到的 Cookie 更新，采用 CAS；
+- Cookie、代理密码、Authorization 和 CDP websocket token 不得进入日志。
 
 Runtime 必须做到：
 - 每账号独立 BrowserContext、下载目录和代理出口；
-- Cookie 注入前清空上下文 Cookie；结束时销毁 context 和页面；
+- Cookie 注入前确保上下文干净；结束时销毁 context 和页面；
 - 账号代理解析失败或认证失败时失败关闭；
 - 浏览器进程、CDP 连接、代理 relay 均可取消和回收；
 - 日志与错误不得包含 Cookie、代理密码、完整媒体 URL 或敏感页面内容；
 - 浏览器版本发现、启动参数、进程回收在 Windows / macOS / Linux / Docker 上有一致契约。
 
-大媒体不能通过一次普通 `native_call` 返回（宿主 helper 请求/响应有 256 KiB 限制）。图片/视频需要分块媒体资源通道或宿主资源句柄，不能把 Base64 大文件塞进 JSON。
+详细宿主边界和实施顺序见 Agent2API 的 `docs/architecture/native-helper-capability-v1.md`。
 
 ## 4. 视频任务接口判断
 
