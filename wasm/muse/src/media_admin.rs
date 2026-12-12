@@ -15,6 +15,7 @@ fn append_record(
     operation: &str,
     mime: &str,
     size: u64,
+    asset_id: &str,
 ) {
     let preview: String = prompt.chars().take(MAX_PREVIEW_CHARS).collect();
     let id = format!("image-{now}-{}", history.len());
@@ -25,7 +26,8 @@ fn append_record(
         "status":"completed",
         "prompt_preview":preview,
         "mime":mime,
-        "size_bytes":size
+        "size_bytes":size,
+        "asset_id":asset_id
     }));
     if history.len() > MAX_HISTORY {
         let excess = history.len() - MAX_HISTORY;
@@ -33,11 +35,13 @@ fn append_record(
     }
 }
 
-pub fn record(prompt: &str, operation: &str, mime: &str, size: u64) -> bool {
+pub fn record(prompt: &str, operation: &str, mime: &str, size: u64, asset_id: &str) -> bool {
     if !matches!(operation, "generation" | "editing")
         || !matches!(mime, "image/png" | "image/jpeg" | "image/webp")
         || size == 0
         || size > 32 * 1024 * 1024
+        || asset_id.is_empty()
+        || asset_id.len() > 128
     {
         return false;
     }
@@ -50,7 +54,7 @@ pub fn record(prompt: &str, operation: &str, mime: &str, size: u64) -> bool {
         .map(|items| items.iter().rev().take(MAX_HISTORY).cloned().collect())
         .unwrap_or_default();
     history.reverse();
-    append_record(&mut history, sdk::now(), prompt, operation, mime, size);
+    append_record(&mut history, sdk::now(), prompt, operation, mime, size, asset_id);
     let mut next = before.clone();
     next[HISTORY_FIELD] = json!(history);
     sdk::host("account.update", json!({
@@ -118,7 +122,7 @@ mod tests {
     fn history_is_bounded_and_keeps_only_safe_metadata() {
         let mut history = Vec::new();
         for index in 0..55 {
-            append_record(&mut history, index, &format!("prompt {index}"), "generation", "image/png", 1024);
+            append_record(&mut history, index, &format!("prompt {index}"), "generation", "image/png", 1024, "asset-test");
         }
         assert_eq!(history.len(), MAX_HISTORY);
         assert_eq!(history[0]["created_at"], 5);
@@ -127,12 +131,13 @@ mod tests {
         assert_eq!(history[0]["mime"], "image/png");
         assert!(history[0].get("cookies").is_none());
         assert!(history[0].get("resource").is_none());
+        assert_eq!(history[0]["asset_id"], "asset-test");
     }
 
     #[test]
     fn history_prompt_preview_is_bounded_by_characters() {
         let mut history = Vec::new();
-        append_record(&mut history, 1, &"界".repeat(500), "editing", "image/webp", 4096);
+        append_record(&mut history, 1, &"界".repeat(500), "editing", "image/webp", 4096, "asset-test");
         assert_eq!(history[0]["prompt_preview"].as_str().map(|value| value.chars().count()), Some(MAX_PREVIEW_CHARS));
     }
 }
