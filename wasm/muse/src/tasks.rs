@@ -2,11 +2,22 @@
 
 use agent2api_wasm_sdk::{json, tasks, Error, Result, Value};
 
+const RUNTIME_CHECK: &str = "runtime_diagnostics";
 const SESSION_CHECK: &str = "session_check";
 const SESSION_REFRESH: &str = "session_refresh";
 
 pub fn list() -> Value {
     json!([
+        tasks::Task {
+            id: RUNTIME_CHECK.into(),
+            label: "检查 Muse 浏览器运行环境".into(),
+            enabled: false,
+            times: Vec::new(),
+            interval_ms: Some(24 * 60 * 60 * 1000),
+            utc_offset_minutes: 0,
+            checkin: false,
+            legacy_config: None,
+        },
         tasks::Task {
             id: SESSION_CHECK.into(),
             label: "检查 Muse 登录状态".into(),
@@ -32,6 +43,7 @@ pub fn list() -> Value {
 
 pub fn categories() -> Value {
     json!({
+        RUNTIME_CHECK: tasks::Category::Maintenance,
         SESSION_CHECK: tasks::Category::Maintenance,
         SESSION_REFRESH: tasks::Category::Maintenance
     })
@@ -41,6 +53,14 @@ pub fn run(params: &Value) -> Result<Value> {
     let task_id = params["task"].as_str()
         .or_else(|| params["id"].as_str()).unwrap_or("");
     match task_id {
+        RUNTIME_CHECK => {
+            let result = super::check_runtime(params)?;
+            match result["status"].as_str() {
+                Some("ready") => Ok(tasks::result(true, "Muse Chromium Runtime 正常；浏览器进程与账号隔离上下文状态已检查。")),
+                Some("browser_stopped") => Ok(tasks::result(false, "已找到 Chromium，但浏览器进程尚未启动；执行 Muse 登录检查或生成任务时会按需启动。")),
+                _ => Ok(tasks::result(false, "未找到 Chromium/Chrome；请安装浏览器并确认其可从 PATH 访问。")),
+            }
+        }
         SESSION_CHECK => {
             let result = super::check_session(params)?;
             match result["status"].as_str() {
@@ -69,11 +89,13 @@ mod tests {
     #[test]
     fn session_check_is_a_manual_first_maintenance_task() {
         let tasks: Vec<tasks::Task> = serde_json::from_value(list()).expect("valid task list");
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].id, SESSION_CHECK);
-        assert_eq!(tasks[1].id, SESSION_REFRESH);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].id, RUNTIME_CHECK);
+        assert_eq!(tasks[1].id, SESSION_CHECK);
+        assert_eq!(tasks[2].id, SESSION_REFRESH);
         assert!(tasks.iter().all(|task| !task.enabled));
         assert!(tasks.iter().all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
+        assert_eq!(categories()[RUNTIME_CHECK], "maintenance");
         assert_eq!(categories()[SESSION_CHECK], "maintenance");
         assert_eq!(categories()[SESSION_REFRESH], "maintenance");
     }
