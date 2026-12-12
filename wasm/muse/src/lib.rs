@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod account;
+mod account_admin;
 mod chat;
 mod tasks;
 
@@ -514,6 +515,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "tasks.list" => Ok(tasks::list()),
         "tasks.categories" => Ok(tasks::categories()),
         "tasks.run" => tasks::run(&params),
+        "admin.action" if params["action"] == "account.summary" => account_admin::summary(),
+        "admin.action" if params["action"] == "account.rename" => account_admin::rename(&params),
         "admin.action" if params["action"] == "runtime.diagnostics" => check_runtime(&params),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" if params["action"] == "session.check" => check_session(&params),
