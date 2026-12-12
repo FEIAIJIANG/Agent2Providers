@@ -187,12 +187,16 @@ mod tests {
         assert_eq!(tasks[6].id, SESSION_REFRESH);
         assert!(tasks.iter().filter(|task| task.id != VIDEO_WORKER).all(|task| !task.enabled));
         assert!(tasks.iter().find(|task| task.id == VIDEO_WORKER).is_some_and(|task| task.enabled));
-        assert!(tasks.iter().all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
+        assert!(tasks.iter().filter(|task| task.id != VIDEO_WORKER)
+            .all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
+        assert_eq!(tasks.iter().find(|task| task.id == VIDEO_WORKER)
+            .and_then(|task| task.interval_ms), Some(60 * 1000));
         assert_eq!(categories()[RUNTIME_CHECK], "maintenance");
         assert_eq!(categories()[SESSION_CHECK], "maintenance");
         assert_eq!(categories()[SESSION_REFRESH], "maintenance");
         assert_eq!(categories()[MEDIA_HISTORY], "maintenance");
         assert_eq!(categories()[MEDIA_HISTORY_CLEAR], "maintenance");
         assert_eq!(categories()[MEDIA_ASSETS_CLEAR], "maintenance");
+        assert_eq!(categories()[VIDEO_WORKER], "maintenance");
     }
 }
