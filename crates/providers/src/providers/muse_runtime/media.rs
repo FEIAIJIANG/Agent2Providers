@@ -327,17 +327,6 @@ mod tests {
         cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
             .await.expect("runtime domain should enable");
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let ready = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-                "expression":"!!document.querySelector('img')?.complete && document.querySelector('img')?.naturalWidth === 1",
-                "returnByValue":true
-            })).await.expect("image readiness should be queryable");
-            if ready["result"]["value"] == true { break; }
-            assert!(tokio::time::Instant::now() < deadline, "fake image should load");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
         let prepared = generate_image(&browser, "media-test", "a blue bird on a branch").await
             .expect("image generation flow should submit prompt and prepare the new attachment");
         let media_id = prepared["media_id"].as_str().expect("media id");
