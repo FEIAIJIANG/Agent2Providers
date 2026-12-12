@@ -168,6 +168,7 @@ fn check_runtime(params: &Value) -> Result<Value> {
         "contextCount":status["context_count"].as_u64().unwrap_or(0),
         "accountContext":status["account_context"] == true,
         "accountProxyConfigured":status["account_proxy_configured"] == true,
+        "proxyMode":status["proxy_mode"].as_str().unwrap_or("not_configured"),
         "pendingUploads":status["pending_uploads"].as_u64().unwrap_or(0),
         "mediaActive":status["media_active"] == true,
         "platform":runtime["platform"],
