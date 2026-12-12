@@ -142,6 +142,89 @@ fn refresh_session(params: &Value) -> Result<Value> {
     Ok(json!({"status":"authenticated","updated":true,"cookieCount":cookie_count}))
 }
 
+fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value> {
+    use base64::Engine as _;
+
+    let media_id = media["media_id"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Error::http(502, "Muse 图片句柄无效"))?;
+    let mime = media["mime"].as_str()
+        .filter(|value| matches!(*value, "image/png" | "image/jpeg" | "image/webp" | "image/avif"))
+        .ok_or_else(|| Error::http(502, "Muse 图片格式不受支持"))?;
+    let total = media["size"].as_u64()
+        .filter(|value| *value > 0 && *value <= 32 * 1024 * 1024)
+        .ok_or_else(|| Error::http(502, "Muse 图片大小无效"))?;
+    let chunk_size = media["chunk_bytes"].as_u64()
+        .filter(|value| (1..=48 * 1024).contains(value))
+        .ok_or_else(|| Error::http(502, "Muse 图片分块配置无效"))?;
+    let resource = sdk::images::Resource::create(mime)?;
+    let mut offset = 0_u64;
+    while offset < total {
+        let length = chunk_size.min(total - offset);
+        let chunk = match sdk::native_call("muse.browser.v1", "media.read_chunk", json!({
+            "account_key":account_key,
+            "media_id":media_id,
+            "offset":offset,
+            "length":length
+        })) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = resource.remove();
+                let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                    "account_key":account_key,"media_id":media_id
+                }));
+                return Err(error);
+            }
+        };
+        let decoded = match chunk["data"].as_str()
+            .ok_or_else(|| Error::http(502, "Muse 图片分块缺少数据"))
+            .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded)
+                .map_err(|_| Error::http(502, "Muse 图片分块编码无效"))) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = resource.remove();
+                let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                    "account_key":account_key,"media_id":media_id
+                }));
+                return Err(error);
+            }
+        };
+        let next = offset.saturating_add(decoded.len() as u64);
+        if decoded.is_empty()
+            || decoded.len() as u64 > length
+            || chunk["offset"].as_u64() != Some(offset)
+            || chunk["next_offset"].as_u64() != Some(next)
+            || chunk["total_size"].as_u64() != Some(total)
+            || chunk["done"] != (next == total)
+        {
+            let _ = resource.remove();
+            let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                "account_key":account_key,"media_id":media_id
+            }));
+            return Err(Error::http(502, "Muse 图片分块顺序或长度校验失败"));
+        }
+        if let Err(error) = resource.append(&decoded) {
+            let _ = resource.remove();
+            let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                "account_key":account_key,"media_id":media_id
+            }));
+            return Err(error);
+        }
+        offset = next;
+    }
+    if let Err(error) = sdk::native_call("muse.browser.v1", "media.clear", json!({
+        "account_key":account_key,"media_id":media_id
+    })) {
+        let _ = resource.remove();
+        return Err(error);
+    }
+    if let Err(error) = resource.seal() {
+        let _ = resource.remove();
+        return Err(error);
+    }
+    Ok(json!({"resource":resource.id}))
+}
+
 fn generate_image(params: &Value) -> Result<Value> {
     let prompt = params["payload"]["prompt"].as_str()
         .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
@@ -176,10 +259,12 @@ fn generate_image(params: &Value) -> Result<Value> {
         Some("logged_out") => return Err(Error::http(401, "Muse Cookie 已失效，请重新登录后导入")),
         _ => return Err(Error::http(503, "Muse 登录状态暂时无法确认；未发送图片生成请求")),
     }
-    sdk::native_call("muse.browser.v1", "media.generate_image", json!({
+    let generated = sdk::native_call("muse.browser.v1", "media.generate_image", json!({
         "account_key":ACCOUNT_KEY,
         "prompt":prompt
-    }))
+    }))?;
+    let image = materialize_image_resource(ACCOUNT_KEY, &generated)?;
+    Ok(sdk::images::response(vec![image], json!({})))
 }
 
 fn handle(method: &str, params: Value) -> Result<Value> {
