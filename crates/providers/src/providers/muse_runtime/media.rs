@@ -249,7 +249,6 @@ pub(super) async fn clear(
             return Err("媒体句柄与当前账号不匹配".to_string());
         }
         let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
-        context.media = None;
         (runtime.port, target)
     };
     let expression = format!(r#"(() => {{
@@ -262,6 +261,16 @@ pub(super) async fn clear(
     })).await?;
     if cleared["result"]["value"] != true {
         return Err("浏览器中的图片资源未能释放".to_string());
+    }
+    {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
+        if context.media.as_ref().is_none_or(|handle| handle.id != media_id) {
+            return Err("媒体句柄在清理期间发生变化".to_string());
+        }
+        context.media = None;
     }
     Ok(json!({"cleared":true}))
 }
