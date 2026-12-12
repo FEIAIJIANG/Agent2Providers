@@ -156,7 +156,7 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
         .filter(|value| !value.is_empty() && value.len() <= 128)
         .ok_or_else(|| Error::http(502, "Muse 图片句柄无效"))?;
     let mime = media["mime"].as_str()
-        .filter(|value| matches!(*value, "image/png" | "image/jpeg" | "image/webp" | "image/avif"))
+        .filter(|value| matches!(*value, "image/png" | "image/jpeg" | "image/webp"))
         .ok_or_else(|| Error::http(502, "Muse 图片格式不受支持"))?;
     let total = media["size"].as_u64()
         .filter(|value| *value > 0 && *value <= 32 * 1024 * 1024)
@@ -303,10 +303,8 @@ fn images_generate(params: &Value) -> Result<Value> {
     }
     if body["background"].as_str().is_some_and(|value| value != "auto")
         || body["moderation"].as_str().is_some_and(|value| value != "auto")
-        || body["output_format"].as_str().is_some_and(|value| value != "png")
-        || !body["output_compression"].is_null()
     {
-        return Err(Error::http(400, "Muse 图片通道暂只支持默认背景/审核与 PNG 原始输出"));
+        return Err(Error::http(400, "Muse 图片通道暂只支持默认背景和默认审核策略"));
     }
     let mut expanded_prompt = prompt.to_string();
     if let Some(size) = body["size"].as_str().filter(|value| *value != "auto") {
