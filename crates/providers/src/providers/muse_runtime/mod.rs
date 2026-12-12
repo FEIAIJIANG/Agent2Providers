@@ -90,10 +90,11 @@ fn runtime_report() -> Value {
         "helper": HELPER_ID,
         "runtime": "chromium",
         "available": executable.is_some(),
+        "executable_found": executable.is_some(),
         "discovery": if executable.is_some() { "PATH" } else { "not_found" },
         "platform": std::env::consts::OS,
         "architecture": std::env::consts::ARCH,
-        "launch_supported": executable.is_some(),
+        "launch_supported": false,
     })
 }
 
@@ -109,7 +110,7 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
     let mut slot = browser.lock().await;
     if let Some(existing) = slot.as_mut() {
         if existing.is_running().await {
-            return Ok(json!({ "running": true, "port": existing.port, "reused": true }));
+            return Ok(json!({ "running": true, "reused": true }));
         }
     }
     if let Some(stale) = slot.take() { stale.stop().await; }
@@ -150,7 +151,7 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
                 .filter(|port| *port > 0)
             {
                 *slot = Some(BrowserRuntime { child, profile_dir, port });
-                return Ok(json!({ "running": true, "port": port, "reused": false }));
+                return Ok(json!({ "running": true, "reused": false }));
             }
         }
         if !matches!(child.try_wait(), Ok(None)) {
