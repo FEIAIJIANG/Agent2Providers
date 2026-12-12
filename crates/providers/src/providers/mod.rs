@@ -42,6 +42,8 @@ pub mod lobsterai;
 pub mod loomy;
 #[cfg(feature = "modelscope")]
 pub mod modelscope;
+#[cfg(feature = "muse")]
+pub mod muse;
 #[cfg(feature = "monkeycode")]
 pub mod monkeycode;
 #[cfg(feature = "officeace")]
@@ -86,6 +88,9 @@ pub fn registry() -> Vec<BoxProvider> {
 
     #[cfg(feature = "demo")]
     list.push(Box::new(demo::DemoProvider));
+
+    #[cfg(feature = "muse")]
+    list.push(Box::new(muse::MuseProvider));
 
     #[cfg(feature = "commandcode")]
     list.push(Box::new(commandcode::CommandCodeProvider));
