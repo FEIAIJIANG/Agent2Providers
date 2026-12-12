@@ -66,15 +66,26 @@ pub fn record(prompt: &str, operation: &str, mime: &str, size: u64, asset_id: &s
 
 /// Return newest-first metadata only; never expose cookies or media bytes.
 pub fn list() -> Result<Value> {
-    let _lock = sdk::AccountLock::acquire()?;
-    let record = sdk::account()?;
-    if record["provider"].as_str() != Some("muse") {
-        return Err(Error::http(409, "当前账号不是 Muse 账号"));
-    }
-    let mut entries: Vec<Value> = record["secret"][HISTORY_FIELD].as_array()
-        .map(|items| items.iter().rev().take(MAX_HISTORY).cloned().collect())
-        .unwrap_or_default();
-    Ok(json!({"count":entries.len(),"limit":MAX_HISTORY,"items":entries}))
+    let entries = {
+        let _lock = sdk::AccountLock::acquire()?;
+        let record = sdk::account()?;
+        if record["provider"].as_str() != Some("muse") {
+            return Err(Error::http(409, "当前账号不是 Muse 账号"));
+        }
+        record["secret"][HISTORY_FIELD].as_array()
+            .map(|items| items.iter().rev().take(MAX_HISTORY).cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    // The host returns only sealed assets owned by the currently selected account.
+    let assets = sdk::native_call("agent2api.media-assets.v1", "media.asset.list", json!({"limit":MAX_HISTORY}))?;
+    let asset_count = assets.as_array().map_or(0, Vec::len);
+    Ok(json!({
+        "count":entries.len(),
+        "limit":MAX_HISTORY,
+        "items":entries,
+        "asset_count":asset_count,
+        "assets":assets
+    }))
 }
 
 /// Clear only the activity index. It does not delete host API response resources.
