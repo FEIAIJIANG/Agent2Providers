@@ -38,13 +38,23 @@ fn account_record() -> Result<Value> {
 /// Queue a task and return immediately; the host's account-scoped maintenance worker executes it.
 pub fn create(params: &Value) -> Result<Value> {
     let prompt = params["payload"]["prompt"].as_str().unwrap_or("");
-    let duration = params["payload"]["duration_seconds"].as_u64().unwrap_or(8);
-    let aspect = params["payload"]["aspect_ratio"].as_str().unwrap_or("16:9");
+    let duration = match params["payload"].get("duration_seconds") {
+        Some(value) => value.as_u64().ok_or_else(|| Error::http(400, "视频时长必须是整数"))?,
+        None => 8,
+    };
+    let aspect = match params["payload"].get("aspect_ratio") {
+        Some(value) => value.as_str().ok_or_else(|| Error::http(400, "视频宽高比必须是文本"))?,
+        None => "16:9",
+    };
     validate_request(prompt, duration, aspect)?;
     let _lock = sdk::AccountLock::acquire()?;
     let _record = account_record()?;
-    let idempotency_key = params["payload"]["idempotency_key"].as_str()
-        .filter(|value| !value.is_empty() && value.len() <= 256);
+    let idempotency_key = match params["payload"].get("idempotency_key") {
+        None => None,
+        Some(value) => Some(value.as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 256)
+            .ok_or_else(|| Error::http(400, "视频任务幂等键无效"))?),
+    };
     let mut payload = json!({
         "media_kind":"video",
         "request":{
@@ -128,53 +138,64 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
     if !matches!(mime, "video/mp4" | "video/webm" | "video/quicktime") {
         return Err(Error::http(502, "Muse 返回了不支持的视频格式"));
     }
-    let begun = sdk::native_call(ASSETS_HELPER, "media.asset.begin", json!({
-        "task_id":task_id,
-        "kind":"video",
-        "mime":mime
-    }))?;
-    let resource_id = begun["resource_id"].as_str()
-        .filter(|value| !value.is_empty() && value.len() <= 128)
-        .ok_or_else(|| Error::http(502, "宿主未返回视频资源 ID"))?
-        .to_string();
-    let mut offset = 0u64;
-    while offset < size {
-        if canceled(task_id)? {
-            let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
-            clear_video(media_id);
-            return Err(Error::http(409, "视频任务已取消；已丢弃未完成的输出"));
+
+    let mut created_resource: Option<String> = None;
+    let result = (|| -> Result<String> {
+        let begun = sdk::native_call(ASSETS_HELPER, "media.asset.begin", json!({
+            "task_id":task_id,
+            "kind":"video",
+            "mime":mime
+        }))?;
+        let resource_id = begun["resource_id"].as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .ok_or_else(|| Error::http(502, "宿主未返回视频资源 ID"))?
+            .to_string();
+        created_resource = Some(resource_id.clone());
+        let mut offset = 0u64;
+        while offset < size {
+            if canceled(task_id)? {
+                let _ = advance(&get_task(task_id)?, "canceled", None, None);
+                return Err(Error::http(409, "视频任务已取消；已丢弃未完成的输出"));
+            }
+            let length = CHUNK_BYTES.min(size - offset);
+            let chunk = sdk::native_call(BROWSER_HELPER, "media.read_chunk", json!({
+                "account_key":ACCOUNT_KEY,
+                "media_id":media_id,
+                "offset":offset,
+                "length":length
+            }))?;
+            let data = chunk["data"].as_str()
+                .filter(|value| !value.is_empty() && value.len() <= 64 * 1024)
+                .ok_or_else(|| Error::http(502, "Muse 视频分片无效"))?;
+            let appended = sdk::native_call(ASSETS_HELPER, "media.asset.append", json!({
+                "resource_id":resource_id,
+                "offset":offset,
+                "data":data
+            }))?;
+            let next = appended["next_offset"].as_u64()
+                .filter(|next| *next > offset && *next <= size)
+                .ok_or_else(|| Error::http(502, "宿主视频上传偏移异常"))?;
+            offset = next;
         }
-        let length = CHUNK_BYTES.min(size - offset);
-        let chunk = sdk::native_call(BROWSER_HELPER, "media.read_chunk", json!({
-            "account_key":ACCOUNT_KEY,
-            "media_id":media_id,
-            "offset":offset,
-            "length":length
-        }))?;
-        let data = chunk["data"].as_str()
-            .filter(|value| !value.is_empty() && value.len() <= 64 * 1024)
-            .ok_or_else(|| Error::http(502, "Muse 视频分片无效"))?;
-        let appended = sdk::native_call(ASSETS_HELPER, "media.asset.append", json!({
-            "resource_id":resource_id,
-            "offset":offset,
-            "data":data
-        }))?;
-        let next = appended["next_offset"].as_u64()
-            .filter(|next| *next > offset && *next <= size)
-            .ok_or_else(|| Error::http(502, "宿主视频上传偏移异常"))?;
-        offset = next;
+        if canceled(task_id)? {
+            return Err(Error::http(409, "视频任务已取消；已丢弃输出文件"));
+        }
+        let sealed = sdk::native_call(ASSETS_HELPER, "media.asset.seal", json!({"resource_id":resource_id}))?;
+        if sealed["state"] != "sealed" || sealed["task_id"].as_str() != Some(task_id) {
+            return Err(Error::http(502, "宿主视频资源封存或任务归属验证失败"));
+        }
+        Ok(resource_id)
+    })();
+
+    if result.is_err() {
+        if let Some(resource_id) = created_resource {
+            // If the task was already moved to canceled/failed, deleting the
+            // partial asset preserves that terminal audit state.
+            let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
+        }
     }
-    if canceled(task_id)? {
-        let _ = sdk::native_call(ASSETS_HELPER, "media.asset.delete", json!({"resource_id":resource_id}));
-        clear_video(media_id);
-        return Err(Error::http(409, "视频任务已取消；已丢弃输出文件"));
-    }
-    let sealed = sdk::native_call(ASSETS_HELPER, "media.asset.seal", json!({"resource_id":resource_id}))?;
     clear_video(media_id);
-    if sealed["state"] != "sealed" || sealed["task_id"].as_str() != Some(task_id) {
-        return Err(Error::http(502, "宿主视频资源封存或任务归属验证失败"));
-    }
-    Ok(resource_id)
+    result
 }
 
 fn process_task(task: &Value) -> Result<bool> {
