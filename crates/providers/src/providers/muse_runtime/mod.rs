@@ -22,6 +22,7 @@ pub const ID: &str = "muse-runtime";
 pub const HELPER_ID: &str = "muse.browser.v1";
 const CALLER_ID: &str = "muse";
 const OP_RUNTIME_CHECK: &str = "runtime.check";
+const OP_RUNTIME_STATUS: &str = "runtime.status";
 const OP_BROWSER_START: &str = "browser.start";
 const OP_BROWSER_STOP: &str = "browser.stop";
 const OP_CONTEXT_ENSURE: &str = "context.ensure";
@@ -127,6 +128,24 @@ fn runtime_report() -> Value {
         "platform": std::env::consts::OS,
         "architecture": std::env::consts::ARCH,
         "launch_supported": true,
+    })
+}
+
+async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Value {
+    let mut slot = browser.lock().await;
+    let Some(runtime) = slot.as_mut() else {
+        return json!({"running":false,"context_count":0,"account_context":false,
+            "account_proxy_configured":false,"pending_uploads":0,"media_active":false});
+    };
+    let running = runtime.is_running().await;
+    let context = runtime.contexts.get(account_key);
+    json!({
+        "running":running,
+        "context_count":runtime.contexts.len(),
+        "account_context":context.is_some(),
+        "account_proxy_configured":context.and_then(|item| item.proxy_server.as_ref()).is_some(),
+        "pending_uploads":context.map(|item| item.uploads.len()).unwrap_or(0),
+        "media_active":context.and_then(|item| item.media.as_ref()).is_some()
     })
 }
 
@@ -689,7 +708,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS],
+            "operations": [OP_RUNTIME_CHECK, OP_RUNTIME_STATUS, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS],
         })]
     }
 
@@ -709,7 +728,7 @@ impl Provider for MuseRuntimeProvider {
                 return Err("未知的 Muse Runtime Helper".to_string());
             }
             match operation {
-                OP_RUNTIME_CHECK | OP_BROWSER_START | OP_BROWSER_STOP => {
+                OP_RUNTIME_CHECK | OP_RUNTIME_STATUS | OP_BROWSER_START | OP_BROWSER_STOP => {
                     if !payload.is_object() || payload.as_object().is_some_and(|fields| !fields.is_empty()) {
                         return Err("该 Muse Runtime 操作不接受参数".to_string());
                     }
@@ -719,6 +738,14 @@ impl Provider for MuseRuntimeProvider {
                         OP_BROWSER_STOP => Ok(stop_browser(&self.browser).await),
                         _ => Err("无效操作".to_string()),
                     }
+                }
+                OP_RUNTIME_STATUS => {
+                    let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
+                    if fields.len() != 1 { return Err("运行状态检查只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    Ok(runtime_status(&self.browser, key).await)
                 }
                 OP_CONTEXT_ENSURE => {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
@@ -1109,6 +1136,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_RUNTIME_STATUS, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS]));
     }
 }
