@@ -1,0 +1,30 @@
+name: Muse WASM check
+
+on:
+  push:
+    branches: [feat/muse-native-provider]
+    paths:
+      - "wasm/**"
+      - ".github/workflows/muse-wasm-check.yml"
+  pull_request:
+    paths:
+      - "wasm/**"
+      - ".github/workflows/muse-wasm-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --manifest-path wasm/Cargo.toml --all -- --check
+      - name: Check Muse WASM package
+        run: cargo check --manifest-path wasm/Cargo.toml -p agent2api-wasm-muse --target wasm32-unknown-unknown
