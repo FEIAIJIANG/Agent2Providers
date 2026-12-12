@@ -123,7 +123,7 @@ fn refresh_session(params: &Value) -> Result<Value> {
     sdk::native_call("muse.browser.v1", "context.set_cookies", json!({
         "account_key":account_key,
         "cookies":original_cookies,
-        "cookies_exp":original_expiry
+        "expires":original_expiry
     }))?;
     let verified = sdk::native_call("muse.browser.v1", "session.verify", json!({"account_key":account_key}))?;
     match verified["status"].as_str() {
@@ -204,7 +204,7 @@ fn check_session(params: &Value) -> Result<Value> {
     sdk::native_call("muse.browser.v1", "browser.start", json!({}))?;
     sdk::native_call("muse.browser.v1", "context.ensure", json!({"account_key":account_key}))?;
     sdk::native_call("muse.browser.v1", "context.set_cookies", json!({
-        "account_key":account_key,"cookies":cookies,"cookies_exp":expires
+        "account_key":account_key,"cookies":cookies,"expires":expires
     }))?;
     let verified = sdk::native_call("muse.browser.v1", "session.verify", json!({"account_key":account_key}))?;
     let status = match verified["status"].as_str() {
@@ -525,7 +525,7 @@ fn generate_image_prompt(prompt: &str, references: &[Value]) -> Result<Value> {
     sdk::native_call("muse.browser.v1", "context.set_cookies", json!({
         "account_key":ACCOUNT_KEY,
         "cookies":cookies,
-        "cookies_exp":expires
+        "expires":expires
     }))?;
     let verified = sdk::native_call("muse.browser.v1", "session.verify", json!({"account_key":ACCOUNT_KEY}))?;
     match verified["status"].as_str() {
