@@ -34,6 +34,10 @@ const OP_MEDIA_GENERATE_IMAGE: &str = "media.generate_image";
 const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
 const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
 const OP_MEDIA_CLEAR: &str = "media.clear";
+const OP_MEDIA_UPLOAD_BEGIN: &str = "media.upload_begin";
+const OP_MEDIA_UPLOAD_CHUNK: &str = "media.upload_chunk";
+const OP_MEDIA_UPLOAD_ATTACH: &str = "media.upload_attach";
+const OP_MEDIA_CLEAR_UPLOADS: &str = "media.clear_uploads";
 
 #[cfg(test)]
 static CHROMIUM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -580,7 +584,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS],
         })]
     }
 
@@ -629,6 +633,48 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
+                }
+                OP_MEDIA_UPLOAD_BEGIN => {
+                    let fields = payload.as_object().ok_or_else(|| "参考素材上传参数无效".to_string())?;
+                    if fields.len() != 4 { return Err("参考素材上传开始只接受账号、句柄、MIME 和长度".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let upload_id = fields.get("upload_id").and_then(Value::as_str)
+                        .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
+                    let mime = fields.get("mime").and_then(Value::as_str)
+                        .ok_or_else(|| "参考素材 MIME 无效".to_string())?;
+                    let size = fields.get("size").and_then(Value::as_u64)
+                        .ok_or_else(|| "参考素材长度无效".to_string())?;
+                    media::begin_upload(&self.browser, key, upload_id, mime, size).await
+                }
+                OP_MEDIA_UPLOAD_CHUNK => {
+                    let fields = payload.as_object().ok_or_else(|| "参考素材分块参数无效".to_string())?;
+                    if fields.len() != 4 { return Err("参考素材分块只接受账号、句柄、偏移和数据".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let upload_id = fields.get("upload_id").and_then(Value::as_str)
+                        .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
+                    let offset = fields.get("offset").and_then(Value::as_u64)
+                        .ok_or_else(|| "参考素材偏移无效".to_string())?;
+                    let data = fields.get("data").and_then(Value::as_str)
+                        .ok_or_else(|| "参考素材分块数据无效".to_string())?;
+                    media::write_upload_chunk(&self.browser, key, upload_id, offset, data).await
+                }
+                OP_MEDIA_UPLOAD_ATTACH => {
+                    let fields = payload.as_object().ok_or_else(|| "参考素材附加参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("参考素材附加只接受账号和句柄".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let upload_id = fields.get("upload_id").and_then(Value::as_str)
+                        .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
+                    media::attach_upload(&self.browser, key, upload_id).await
+                }
+                OP_MEDIA_CLEAR_UPLOADS => {
+                    let fields = payload.as_object().ok_or_else(|| "参考素材清理参数无效".to_string())?;
+                    if fields.len() != 1 { return Err("参考素材清理只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    media::clear_uploads(&self.browser, key).await
                 }
                 OP_MEDIA_GENERATE_IMAGE => {
                     let fields = payload.as_object().ok_or_else(|| "图片生成参数无效".to_string())?;
@@ -958,6 +1004,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS]));
     }
 }
