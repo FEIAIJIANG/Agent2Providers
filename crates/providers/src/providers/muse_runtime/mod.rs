@@ -537,9 +537,9 @@ mod tests {
         start_browser(&browser).await.expect("real Chromium should start");
         ensure_context(&browser, "account-a", Some("direct://".to_string())).await.expect("first BrowserContext should be created");
         ensure_context(&browser, "account-b", Some("direct://".to_string())).await.expect("second BrowserContext should be created");
-        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a"}))
+        set_context_cookies(&browser, "account-a", &json!({"hatch_sess":"session-a"}), None)
             .await.expect("first account Cookie should be applied");
-        set_context_cookies(&browser, "account-b", &json!({"hatch_sess":"session-b"}))
+        set_context_cookies(&browser, "account-b", &json!({"hatch_sess":"session-b"}), None)
             .await.expect("second account Cookie should be applied");
 
         let (port, first_id, second_id) = {
