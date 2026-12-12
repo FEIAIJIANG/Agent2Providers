@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按宿主账号创建/复用/销毁 BrowserContext，以及受限的 `context.set_cookies`：Cookie 按 `.muse.ai` 域作用域注入，导入的 `cookies_exp` 会保留，过期的 `hatch_sess` 会被拒绝。新增真实 Chrome CI：成功启动系统 Chrome，创建两个 BrowserContext，分别注入不同 `hatch_sess`，再通过 CDP 读取并验证 Cookie jar 不串号；完整原生 Provider 包编译也通过（run 48932328074）。Agent2API 宿主账号绑定代码和 helper 的 `host_account_id` 契约已提交到两个集成分支。真实 Muse 登录、代理认证、系统代理接入、页面操作、聊天、图片和视频仍未完成；宿主代码仍待宿主 CI/集成验收。新增真实 Chrome 按 BrowserContext 代理路由测试和完整 Provider 编译均通过（run 48932949210）。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按宿主账号创建/复用/销毁 BrowserContext，以及受限的 `context.set_cookies`：Cookie 按 `.muse.ai` 域作用域注入，导入的 `cookies_exp` 会保留，过期的 `hatch_sess` 会被拒绝。新增真实 Chrome CI：成功启动系统 Chrome，创建两个 BrowserContext，分别注入不同 `hatch_sess`，再通过 CDP 读取并验证 Cookie jar 不串号；完整原生 Provider 包编译也通过（run 48933882811）。Agent2API 宿主账号绑定代码和 helper 的 `host_account_id` 契约已提交到两个集成分支。真实 Muse 登录、代理认证、系统代理接入、页面操作、聊天、图片和视频仍未完成；Agent2API 宿主账号/代理绑定的定向测试已通过（run 48933273341），跨仓真实 Muse 登录验收仍待完成。新增真实 Chrome 按 BrowserContext 代理路由测试和完整 Provider 编译均通过（run 48932949210）。
 
 工作分支：`feat/muse-native-provider`
 
@@ -137,7 +137,7 @@ Runtime 必须做到：
 | Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
 | Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928806039） |
 | 每账号 BrowserContext + Cookie jar | 原生 `muse.browser.v1` helper | 真实 Chrome 双账号 Cookie 隔离通过（run 48932328074）；宿主账号绑定代码已提交，宿主 CI 待验收 |
-| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | `.muse.ai` 域作用域、过期时间保留；真实 Chrome 双账号 Cookie jar 隔离测试通过；Muse 登录态尚未验证 |
+| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | `.muse.ai` 域作用域、过期时间保留、过期 hatch_sess 拒绝；真实 Chrome 双账号 Cookie jar 隔离测试通过（run 48933882811）；Muse 登录态尚未验证 |
 | 每账号 HTTP / SOCKS5 代理 | 宿主代理投影 + CDP `proxyServer` | 真实 Chrome 本地代理路由测试通过（run 48932949210）；目前仅无认证 HTTP/SOCKS5 和显式直连；认证/系统代理 fail-closed 待补齐 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
