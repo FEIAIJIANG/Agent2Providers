@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成。Phase 1 已实现 WASM Cookie 导入、Native Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/清理/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回流程。WASM 单元测试与 wasm32 编译通过（run 48937101889）；Native helper 的真实 Chrome/CDP 与完整 Provider 测试针对最新代理导航修复正在运行（run 48937101880）；Agent2API Cookie 读取账号绑定定向测试通过（run 48936667387）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频仍未完成。
+状态：Phase 0 源码盘点已完成。Phase 1 已实现 WASM Cookie 导入、Native Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/清理/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回流程。WASM 单元测试与 wasm32 编译通过（run 48937167189）；Native helper 的真实 Chrome/CDP、Cookie 读取和完整 Provider 编译通过（run 48937163190）；Agent2API Cookie 读取账号绑定定向测试通过（run 48936667387）。Agent2API Ubuntu/Windows 服务端测试已通过，macOS 仍在运行（run 48936667391）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频仍未完成。
 
 工作分支：`feat/muse-native-provider`
 
@@ -158,7 +158,7 @@ Runtime 必须做到：
 - `wasm/muse` 账号导入已有单元测试与 wasm32 编译通过记录。
 - 复用 Agent2API 已有 `native.helpers.v1`，原生 `muse-runtime` Helper 已接入发现/授权/调用。
 - 已实现 Chromium PATH 探测、受监督启动/停止、loopback CDP 命令通道、BrowserContext 生命周期和受限 Cookie 注入；下一步把 account_key 绑定到宿主账号记录，接入每账号代理与 fail-closed 路由，并用真实 Chromium 验证上下文和 Cookie 不串号。
-- 真实 Chrome 双账号 BrowserContext/Cookie jar 隔离及按 BrowserContext 代理路由测试已有通过记录；宿主账号绑定和 Cookie readback 账号绑定定向测试已通过。最新的 CDP 导航稳定性修复正在重跑真实 Chrome 测试。认证代理、系统代理、代理失败关闭、进程树清理和崩溃恢复仍待验证。
+- 真实 Chrome 双账号 BrowserContext/Cookie jar 隔离、Cookie refresh/readback 和按 BrowserContext 代理路由测试已通过（run 48937163190）；宿主账号绑定和 Cookie readback 账号绑定定向测试已通过（run 48936667387）。认证代理、系统代理、代理失败关闭、进程树清理和崩溃恢复仍待验证。
 
 ### Phase 2 — 最小文本聊天
 - 固定 Muse 网页操作协议和取消语义。
