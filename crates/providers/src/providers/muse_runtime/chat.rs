@@ -1,0 +1,123 @@
+//! Muse 页面聊天操作。仅暴露固定页面、固定选择器和受限文本输入。
+use super::{cdp_command_for_target, valid_account_key, BrowserRuntime};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+const MAX_PROMPT_BYTES: usize = 32 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn js_string(value: &str) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|_| "无法安全编码聊天文本".to_string())
+}
+
+pub async fn send(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    message: &str,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    if message.trim().is_empty() || message.len() > MAX_PROMPT_BYTES {
+        return Err("聊天文本为空或超过 32 KiB 限制".to_string());
+    }
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "请先创建并验证该账号的 Muse 页面会话".to_string())?;
+        let target_id = context.target_id.clone()
+            .ok_or_else(|| "Muse 页面尚未初始化；请先验证账号会话".to_string())?;
+        (runtime.port, target_id)
+    };
+
+    let encoded = js_string(message)?;
+    let expression = format!(r#"(() => {{
+        const prompt = {encoded};
+        const visible = e => !!e && e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility !== 'hidden';
+        const composer = [...document.querySelectorAll('textarea')].find(visible);
+        if (!composer || composer.disabled) return JSON.stringify({{ok:false,reason:'composer_unavailable'}});
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        if (!setter) return JSON.stringify({{ok:false,reason:'composer_unavailable'}});
+        setter.call(composer, prompt);
+        composer.dispatchEvent(new Event('input', {{bubbles:true}}));
+        composer.dispatchEvent(new Event('change', {{bubbles:true}}));
+        const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(visible);
+        const send = buttons.find(e => {{
+            const label = (e.getAttribute('aria-label') || '') + ' ' +
+                (e.getAttribute('data-testid') || '') + ' ' + (e.innerText || '');
+            return /send|发送/i.test(label) && !/stop|停止/i.test(label) && !e.disabled;
+        }});
+        if (!send) return JSON.stringify({{ok:false,reason:'send_button_unavailable'}});
+        send.click();
+        return JSON.stringify({{ok:true}});
+    }})()"#);
+    let submitted = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression": expression,
+        "returnByValue": true,
+        "awaitPromise": true
+    })).await?;
+    let state = submitted["result"]["value"].as_str()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .unwrap_or_else(|| json!({}));
+    if state["ok"] != true {
+        return Err(match state["reason"].as_str() {
+            Some("composer_unavailable") => "Muse 输入框当前不可用".to_string(),
+            Some("send_button_unavailable") => "Muse 发送按钮当前不可用".to_string(),
+            _ => "Muse 未能接受聊天消息".to_string(),
+        });
+    }
+
+    const READ: &str = r#"(() => {
+        const visible = e => !!e && e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility !== 'hidden';
+        const assistants = [...document.querySelectorAll('div.hatch-agent-bubble-bg, div[class*="hatch-agent-bubble-bg"]')].filter(visible);
+        const last = assistants[assistants.length - 1];
+        const text = (last?.innerText || '').trim();
+        const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]')].some(visible);
+        const composer = [...document.querySelectorAll('textarea')].find(visible);
+        return JSON.stringify({text,stop,composerReady:!!composer && !composer.disabled});
+    })()"#;
+    let deadline = tokio::time::Instant::now() + CHAT_TIMEOUT;
+    let mut last_text = String::new();
+    let mut stable = 0_u8;
+    loop {
+        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression": READ,
+            "returnByValue": true
+        })).await?;
+        let snapshot = evaluated["result"]["value"].as_str()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .unwrap_or_else(|| json!({}));
+        let text = snapshot["text"].as_str().unwrap_or("").trim();
+        if text.len() > MAX_REPLY_BYTES {
+            return Err("Muse 回复超过 64 KiB 限制".to_string());
+        }
+        if !text.is_empty() && text == last_text { stable = stable.saturating_add(1); }
+        else { stable = 0; }
+        last_text = text.to_string();
+        if !last_text.is_empty() && stable >= 2 && snapshot["stop"] != true {
+            return Ok(json!({"text":last_text,"completed":true,"streaming":false}));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("等待 Muse 回复超时；请检查页面状态后重试".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_is_encoded_as_a_javascript_string_not_executable_code() {
+        let prompt = r#"hello"; alert(document.cookie); //"#;
+        let encoded = js_string(prompt).expect("JSON string encoding");
+        assert!(encoded.starts_with('"'));
+        assert!(encoded.ends_with('"'));
+        assert!(!encoded.contains("alert(document.cookie)"));
+    }
+}
