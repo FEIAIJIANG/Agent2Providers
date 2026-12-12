@@ -205,7 +205,7 @@ fn process_task(task: &Value) -> Result<bool> {
         let _ = advance(task, "canceled", None, None)?;
         return Ok(true);
     }
-    let mut current = advance(task, "processing", None, None)?;
+    let _processing = advance(task, "processing", None, None)?;
     if canceled(task_id)? { return Ok(true); }
     let generated = (|| -> Result<Value> {
         browser_session()?;
@@ -235,10 +235,16 @@ fn process_task(task: &Value) -> Result<bool> {
         if let Some(id) = media["media_id"].as_str() { clear_video(id); }
         return Ok(true);
     }
-    current = get_task(task_id)?;
+    let current = get_task(task_id)?;
+    if current["status"] == "cancel_pending" {
+        let _ = advance(&current, "canceled", None, None)?;
+        if let Some(id) = media["media_id"].as_str() { clear_video(id); }
+        return Ok(true);
+    }
     let _resource_id = match upload_video(task_id, &media) {
         Ok(resource_id) => resource_id,
         Err(error) => {
+            if let Some(id) = media["media_id"].as_str() { clear_video(id); }
             if let Ok(latest) = get_task(task_id) {
                 if latest["status"] == "processing" || latest["status"] == "cancel_pending" {
                     let status = if latest["status"] == "cancel_pending" { "canceled" } else { "failed" };
@@ -251,7 +257,7 @@ fn process_task(task: &Value) -> Result<bool> {
         }
     };
     // media.asset.seal atomically seals the file and completes the associated task.
-    current = get_task(task_id)?;
+    let current = get_task(task_id)?;
     if current["status"] != "completed" {
         if current["status"] == "cancel_pending" {
             let _ = advance(&current, "canceled", None, None)?;
@@ -270,7 +276,9 @@ pub fn run_worker() -> Result<Value> {
     let items = response["data"].as_array().cloned().unwrap_or_default();
     let mut processed = 0usize;
     let mut failed = 0usize;
-    for task in items.iter().filter(|task| task["media_kind"] == "video") {
+    // Process one oldest task per scheduled invocation. Video generation and
+    // chunked persistence can be long-running; this keeps each scheduler lease bounded.
+    if let Some(task) = items.iter().find(|task| task["media_kind"] == "video") {
         match process_task(task) {
             Ok(true) => processed += 1,
             Ok(false) => failed += 1,
