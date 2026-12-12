@@ -29,15 +29,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Chrome for real CDP isolation test
-        uses: browser-actions/setup-chrome@v1
       - name: Diagnose headless Chrome startup
         shell: bash
         run: |
           echo "uid=$(id -u)"
           command -v google-chrome || command -v chromium || command -v chromium-browser
           (google-chrome --version || chromium --version || chromium-browser --version)
-          browser="$(command -v chrome || command -v google-chrome || command -v chromium)"
+          browser="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chrome)"
           echo "selected-smoke-browser=$browser"
           "$browser" --version
           profile="$(mktemp -d)"
