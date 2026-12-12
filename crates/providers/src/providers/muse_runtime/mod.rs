@@ -728,7 +728,7 @@ impl Provider for MuseRuntimeProvider {
                 return Err("未知的 Muse Runtime Helper".to_string());
             }
             match operation {
-                OP_RUNTIME_CHECK | OP_RUNTIME_STATUS | OP_BROWSER_START | OP_BROWSER_STOP => {
+                OP_RUNTIME_CHECK | OP_BROWSER_START | OP_BROWSER_STOP => {
                     if !payload.is_object() || payload.as_object().is_some_and(|fields| !fields.is_empty()) {
                         return Err("该 Muse Runtime 操作不接受参数".to_string());
                     }
