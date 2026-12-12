@@ -482,13 +482,12 @@ async fn wait_for_new_video(
     }
 }
 
-pub(super) async fn generate_video(
-    browser: &Mutex<Option<BrowserRuntime>>,
+fn validate_video_request(
     account_key: &str,
     prompt: &str,
     duration_seconds: u64,
     aspect_ratio: &str,
-) -> Result<Value, String> {
+) -> Result<(), String> {
     if !valid_account_key(account_key) || prompt.trim().is_empty() || prompt.len() > 32 * 1024 - 256 {
         return Err("视频提示词为空、过长或账号标识无效".to_string());
     }
@@ -498,6 +497,17 @@ pub(super) async fn generate_video(
     if aspect_ratio.len() > 16 || !matches!(aspect_ratio, "16:9" | "9:16" | "1:1" | "4:3" | "3:4") {
         return Err("视频宽高比不受支持".to_string());
     }
+    Ok(())
+}
+
+pub(super) async fn generate_video(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    prompt: &str,
+    duration_seconds: u64,
+    aspect_ratio: &str,
+) -> Result<Value, String> {
+    validate_video_request(account_key, prompt, duration_seconds, aspect_ratio)?;
     let baseline = video_sources(browser, account_key).await?;
     let message = format!(
         "Generate a video clip. Create the video itself rather than only describing it. \
@@ -706,7 +716,7 @@ pub(super) async fn read_chunk(
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
         let target_id = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
-        let handle = context.media.clone().ok_or_else(|| "请先准备 Muse 图片资源".to_string())?;
+        let handle = context.media.clone().ok_or_else(|| "请先准备 Muse 媒体资源".to_string())?;
         if handle.id != media_id {
             return Err("媒体句柄与当前账号不匹配".to_string());
         }
@@ -739,11 +749,11 @@ pub(super) async fn read_chunk(
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .unwrap_or_else(|| json!({}));
     if state["ok"] != true {
-        return Err("浏览器中的图片资源已失效，请重新准备".to_string());
+        return Err("浏览器中的媒体资源已失效，请重新准备".to_string());
     }
     let data = state["data"].as_str().filter(|value| !value.is_empty())
-        .ok_or_else(|| "图片分块为空".to_string())?;
-    let actual = state["length"].as_u64().ok_or_else(|| "图片分块长度无效".to_string())?;
+        .ok_or_else(|| "媒体分块为空".to_string())?;
+    let actual = state["length"].as_u64().ok_or_else(|| "媒体分块长度无效".to_string())?;
     if actual != length {
         return Err("图片分块长度与请求不一致".to_string());
     }
@@ -788,7 +798,7 @@ pub(super) async fn clear(
         "expression":expression,"returnByValue":true
     })).await?;
     if cleared["result"]["value"] != true {
-        return Err("浏览器中的图片资源未能释放".to_string());
+        return Err("浏览器中的媒体资源未能释放".to_string());
     }
     {
         let mut slot = browser.lock().await;
@@ -806,6 +816,17 @@ pub(super) async fn clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_request_validation_is_bounded() {
+        assert!(validate_video_request("acct-1", "a moving coastline", 6, "16:9").is_ok());
+        assert!(validate_video_request("acct-1", " ", 6, "16:9").is_err());
+        assert!(validate_video_request("acct-1", "prompt", 0, "16:9").is_err());
+        assert!(validate_video_request("acct-1", "prompt", 61, "16:9").is_err());
+        assert!(validate_video_request("acct-1", "prompt", 6, "2:1").is_err());
+        assert!(validate_video_request("", "prompt", 6, "16:9").is_err());
+        assert!(validate_video_request("acct-1", &"x".repeat(32 * 1024), 6, "16:9").is_err());
+    }
 
     #[tokio::test]
     async fn real_chromium_extracts_image_attachment_in_bounded_chunks() {
