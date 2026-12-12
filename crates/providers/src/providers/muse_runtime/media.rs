@@ -158,36 +158,7 @@ pub(super) async fn attach_upload(
         "expression":COUNT,"returnByValue":true
     })).await?;
     let before = before["result"]["value"].as_str().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
-    cdp_command_for_target(port, &target_id, "DOM.enable", json!({})).await?;
-    let input = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-        "expression":r#"(() => {
-            const roots = (() => {
-                const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-                const legacy = overlay ? (overlay.closest('form') || overlay.parentElement?.parentElement?.parentElement) : null;
-                if (legacy) return [legacy];
-                const textarea = document.querySelector('textarea');
-                if (!textarea) return [];
-                const form = textarea.closest('form');
-                if (form) return [form];
-                const out = []; let node = textarea.parentElement;
-                for (let i=0;i<4 && node && node!==document.body;i++,node=node.parentElement) out.push(node);
-                return out;
-            })();
-            const inputs = [...document.querySelectorAll('input[type="file"]')];
-            for (const root of roots) {
-                const input = inputs.find(candidate => root.contains(candidate));
-                if (input) return input;
-            }
-            return null;
-        })()"#,
-        "returnByValue":false
-    })).await?;
-    let object_id = input["result"]["objectId"].as_str()
-        .ok_or_else(|| "Muse 页面找不到参考素材上传控件".to_string())?;
-    cdp_command_for_target(port, &target_id, "DOM.setFileInputFiles", json!({
-        "files":[path.to_string_lossy()],
-        "objectId":object_id
-    })).await?;
+    super::cdp_set_file_input(port, &target_id, &path).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let current = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
