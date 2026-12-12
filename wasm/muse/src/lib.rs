@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod account;
+mod chat;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
@@ -149,6 +150,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "provider.info" => Ok(metadata()),
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
+        "conversation" => { chat::forward(&params)?; Ok(Value::Null) },
         // Explicit refresh entry point. The host-bound account context supplies
         // the trusted account identity to every native helper operation.
         "token.refresh" => refresh_session(&params),
