@@ -63,12 +63,19 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("browser.stop") => "browser.stop",
                 Some("context.ensure") => "context.ensure",
                 Some("context.dispose") => "context.dispose",
+                Some("context.set_cookies") => "context.set_cookies",
                 _ => return Err(Error::unsupported()),
             };
             let payload = if operation == "context.ensure" || operation == "context.dispose" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
                 json!({"account_key":key})
+            } else if operation == "context.set_cookies" {
+                let account_key = params["payload"]["account_key"].as_str()
+                    .ok_or_else(|| Error::new("缺少账号标识参数"))?;
+                let cookies = params["payload"]["cookies"].as_object()
+                    .ok_or_else(|| Error::new("缺少 Muse Cookie 对象"))?;
+                json!({ "account_key": account_key, "cookies": cookies })
             } else if params["payload"].is_null() || params["payload"] == json!({}) {
                 json!({})
             } else {
