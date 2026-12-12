@@ -7,6 +7,7 @@ const SESSION_CHECK: &str = "session_check";
 const SESSION_REFRESH: &str = "session_refresh";
 const MEDIA_HISTORY: &str = "media_history_summary";
 const MEDIA_HISTORY_CLEAR: &str = "media_history_clear";
+const MEDIA_ASSETS_CLEAR: &str = "media_assets_clear";
 
 pub fn list() -> Value {
     json!([
@@ -51,6 +52,16 @@ pub fn list() -> Value {
             legacy_config: None,
         },
         tasks::Task {
+            id: MEDIA_ASSETS_CLEAR.into(),
+            label: "清理 Muse 持久化媒体文件".into(),
+            enabled: false,
+            times: Vec::new(),
+            interval_ms: Some(24 * 60 * 60 * 1000),
+            utc_offset_minutes: 0,
+            checkin: false,
+            legacy_config: None,
+        },
+        tasks::Task {
             id: SESSION_REFRESH.into(),
             label: "刷新 Muse Cookie 会话".into(),
             enabled: false,
@@ -69,7 +80,8 @@ pub fn categories() -> Value {
         SESSION_CHECK: tasks::Category::Maintenance,
         SESSION_REFRESH: tasks::Category::Maintenance,
         MEDIA_HISTORY: tasks::Category::Maintenance,
-        MEDIA_HISTORY_CLEAR: tasks::Category::Maintenance
+        MEDIA_HISTORY_CLEAR: tasks::Category::Maintenance,
+        MEDIA_ASSETS_CLEAR: tasks::Category::Maintenance
     })
 }
 
@@ -108,6 +120,16 @@ pub fn run(params: &Value) -> Result<Value> {
             let count = result["count"].as_u64().unwrap_or(0);
             Ok(tasks::result(true, &format!("已清理 {count} 条 Muse 图片历史索引；不会删除此前已返回给调用方的图片文件。")))
         }
+        MEDIA_ASSETS_CLEAR => {
+            let result = super::media_admin::clear_assets()?;
+            let deleted = result["deleted"].as_u64().unwrap_or(0);
+            let removed = result["history_entries_removed"].as_u64().unwrap_or(0);
+            Ok(tasks::result(true, if result["truncated"] == true {
+                &format!("本次已删除 {deleted} 个媒体文件，并清理 {removed} 条对应历史记录；达到单次 1,000 个文件上限，仍有剩余文件，请再次运行。")
+            } else {
+                &format!("已删除 {deleted} 个 Muse 持久化媒体文件，并清理 {removed} 条对应历史记录。")
+            }))
+        }
         SESSION_REFRESH => {
             let result = super::refresh_session(params)?;
             let updated = result["updated"] == true;
@@ -128,12 +150,13 @@ mod tests {
     #[test]
     fn session_check_is_a_manual_first_maintenance_task() {
         let tasks: Vec<tasks::Task> = serde_json::from_value(list()).expect("valid task list");
-        assert_eq!(tasks.len(), 5);
+        assert_eq!(tasks.len(), 6);
         assert_eq!(tasks[0].id, RUNTIME_CHECK);
         assert_eq!(tasks[1].id, SESSION_CHECK);
         assert_eq!(tasks[2].id, MEDIA_HISTORY);
         assert_eq!(tasks[3].id, MEDIA_HISTORY_CLEAR);
-        assert_eq!(tasks[4].id, SESSION_REFRESH);
+        assert_eq!(tasks[4].id, MEDIA_ASSETS_CLEAR);
+        assert_eq!(tasks[5].id, SESSION_REFRESH);
         assert!(tasks.iter().all(|task| !task.enabled));
         assert!(tasks.iter().all(|task| task.interval_ms == Some(24 * 60 * 60 * 1000)));
         assert_eq!(categories()[RUNTIME_CHECK], "maintenance");
@@ -141,5 +164,6 @@ mod tests {
         assert_eq!(categories()[SESSION_REFRESH], "maintenance");
         assert_eq!(categories()[MEDIA_HISTORY], "maintenance");
         assert_eq!(categories()[MEDIA_HISTORY_CLEAR], "maintenance");
+        assert_eq!(categories()[MEDIA_ASSETS_CLEAR], "maintenance");
     }
 }
