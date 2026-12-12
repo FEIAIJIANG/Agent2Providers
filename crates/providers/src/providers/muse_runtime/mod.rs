@@ -571,14 +571,24 @@ mod tests {
         let proxy_port = listener.local_addr().expect("proxy address").port();
         let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
         tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
+            for _ in 0..8 {
+                let Ok(Ok((mut socket, _))) = tokio::time::timeout(
+                    Duration::from_secs(2), listener.accept()
+                ).await else { break; };
                 let mut bytes = vec![0_u8; 8192];
                 let size = tokio::io::AsyncReadExt::read(&mut socket, &mut bytes).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&bytes[..size]).to_string();
-                let _ = request_tx.send(request);
+                if request.starts_with("GET http://muse-proxy-test.invalid/") {
+                    let _ = request_tx.send(request);
+                    let _ = tokio::io::AsyncWriteExt::write_all(
+                        &mut socket,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    ).await;
+                    break;
+                }
                 let _ = tokio::io::AsyncWriteExt::write_all(
                     &mut socket,
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ).await;
             }
         });
