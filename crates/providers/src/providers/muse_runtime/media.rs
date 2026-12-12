@@ -715,6 +715,13 @@ mod tests {
         let attached = attach_upload(&browser, "media-test", "ref-0")
             .await.expect("reference image should attach through Chromium file input");
         assert_eq!(attached["attached"], true);
+        {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().expect("Chromium runtime");
+            let upload = runtime.contexts["media-test"].uploads.get("ref-0")
+                .expect("reference file should remain until generation completes");
+            assert!(upload.path.exists());
+        }
 
         let prepared = generate_image(&browser, "media-test", "a blue bird on a branch").await
             .expect("image generation flow should submit prompt and prepare the new attachment");
@@ -727,6 +734,12 @@ mod tests {
         assert_eq!(chunk["done"], true);
         assert_eq!(chunk["mime"], "image/png");
         assert!(!chunk["data"].as_str().unwrap_or("").is_empty());
+        {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().expect("Chromium runtime");
+            assert!(runtime.contexts["media-test"].uploads.is_empty(),
+                "reference upload handles should be cleared after generation");
+        }
         assert!(read_chunk(&browser, "media-test", "other-account-handle", 0, 32).await.is_err());
         assert!(read_chunk(&browser, "media-test", media_id, prepared["size"].as_u64().unwrap_or(1), 32).await.is_err());
         clear(&browser, "media-test", media_id).await.expect("media handle should clear");
