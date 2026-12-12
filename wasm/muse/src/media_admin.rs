@@ -106,22 +106,45 @@ pub fn clear_assets() -> Result<Value> {
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
-    let before = record["secret"].clone();
-    let mut next = before.clone();
-    let history = before[HISTORY_FIELD].as_array().cloned().unwrap_or_default();
-    let kept = history.iter().filter(|entry| {
-        entry["asset_id"].as_str().is_none_or(|id| !deleted_ids.contains(id))
-    }).cloned().collect::<Vec<_>>();
-    let history_entries_removed = history.len().saturating_sub(kept.len());
-    if history_entries_removed > 0 {
-        next[HISTORY_FIELD] = json!(kept);
-        let saved = sdk::host("account.update", json!({
-            "expect":before,
-            "secret":next.clone(),
-            "public":super::account::view(&next)
-        }))?;
-        if saved["updated"] != true {
-            return Err(Error::http(409, "媒体文件已删除，但 Muse 历史索引发生并发变化；请重新检查历史"));
+
+    let mut history_entries_removed = 0usize;
+    if !deleted_ids.is_empty() {
+        // Retry the account CAS against a fresh secret so a concurrent metadata
+        // update cannot leave history pointing at files that were just deleted.
+        let mut saved = false;
+        for attempt in 0..3 {
+            let current = sdk::account()?;
+            if current["provider"].as_str() != Some("muse") {
+                return Err(Error::http(409, "当前账号已切换；媒体文件已删除，请重新检查历史"));
+            }
+            let before = current["secret"].clone();
+            let mut next = before.clone();
+            let history = before[HISTORY_FIELD].as_array().cloned().unwrap_or_default();
+            let kept = history.iter().filter(|entry| {
+                entry["asset_id"].as_str().is_none_or(|id| !deleted_ids.contains(id))
+            }).cloned().collect::<Vec<_>>();
+            let removed = history.len().saturating_sub(kept.len());
+            if removed == 0 {
+                saved = true;
+                break;
+            }
+            next[HISTORY_FIELD] = json!(kept);
+            let response = sdk::host("account.update", json!({
+                "expect":before,
+                "secret":next.clone(),
+                "public":super::account::view(&next)
+            }))?;
+            if response["updated"] == true {
+                history_entries_removed = removed;
+                saved = true;
+                break;
+            }
+            if attempt == 2 {
+                return Err(Error::http(409, "媒体文件已删除，但历史索引发生并发变化；请重新检查历史"));
+            }
+        }
+        if !saved {
+            return Err(Error::http(409, "媒体文件已删除，但历史索引未能同步"));
         }
     }
     Ok(json!({
