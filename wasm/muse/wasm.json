@@ -1,8 +1,13 @@
 {
   "abi": 1,
   "verified": false,
-  "requires": [],
+  "requires": [
+    "native.helpers.v1"
+  ],
   "origins": [],
   "memory_mib": 64,
-  "concurrency": 1
+  "concurrency": 1,
+  "helpers": [
+    "muse.browser.v1"
+  ]
 }
