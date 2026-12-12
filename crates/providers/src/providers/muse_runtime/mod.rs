@@ -42,7 +42,6 @@ struct BrowserContext {
     id: String,
     proxy_server: Option<String>,
     target_id: Option<String>,
-    session_id: Option<String>,
 }
 
 impl BrowserRuntime {
@@ -225,12 +224,6 @@ async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, St
     cdp_command_inner(port, method, params, None).await
 }
 
-async fn cdp_command_in_session(
-    port: u16, method: &str, params: Value, session_id: &str,
-) -> Result<Value, String> {
-    cdp_command_inner(port, method, params, Some(session_id)).await
-}
-
 async fn cdp_command_inner(
     port: u16, method: &str, params: Value, session_id: Option<&str>,
 ) -> Result<Value, String> {
@@ -267,6 +260,54 @@ async fn cdp_command_inner(
     Ok(response["result"].clone())
 }
 
+async fn cdp_command_for_target(
+    port: u16, target_id: &str, method: &str, params: Value,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4)).build()
+        .map_err(|_| "无法创建本机 CDP 客户端".to_string())?;
+    let version: Value = client.get(format!("http://127.0.0.1:{port}/json/version"))
+        .send().await.map_err(|_| "无法连接本机 Chromium DevTools".to_string())?
+        .error_for_status().map_err(|_| "Chromium DevTools 返回错误状态".to_string())?
+        .json().await.map_err(|_| "无法解析 Chromium DevTools 信息".to_string())?;
+    let endpoint = version["webSocketDebuggerUrl"].as_str()
+        .ok_or_else(|| "Chromium 未提供浏览器级 CDP WebSocket".to_string())?;
+    if !endpoint.starts_with(&format!("ws://127.0.0.1:{port}/")) {
+        return Err("拒绝连接非本机 Chromium DevTools 地址".to_string());
+    }
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
+        .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
+        .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
+    socket.send(Message::Text(json!({"id":1,"method":"Target.attachToTarget",
+        "params":{"targetId":target_id,"flatten":true}}).to_string().into()))
+        .await.map_err(|_| "附加 Muse 页面失败".to_string())?;
+    let attached = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(1) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待 CDP 附加响应超时".to_string())??;
+    if !attached["error"].is_null() { return Err("Chromium 拒绝附加 Muse 页面".to_string()); }
+    let session_id = attached["result"]["sessionId"].as_str()
+        .ok_or_else(|| "Chromium 未返回 Muse 页面会话".to_string())?;
+    socket.send(Message::Text(json!({"id":2,"sessionId":session_id,"method":method,"params":params})
+        .to_string().into())).await.map_err(|_| "发送 Muse 页面命令失败".to_string())?;
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = socket.next().await {
+            if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
+                let value: Value = serde_json::from_str(&text).map_err(|_| "CDP 响应格式无效".to_string())?;
+                if value["id"].as_u64() == Some(2) { return Ok(value); }
+            }
+        }
+        Err("CDP 通道提前关闭".to_string())
+    }).await.map_err(|_| "等待 Muse 页面响应超时".to_string())??;
+    let _ = socket.close(None).await;
+    if !response["error"].is_null() { return Err("Chromium 拒绝了 Muse 页面命令".to_string()); }
+    Ok(response["result"].clone())
+}
+
 async fn ensure_context(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
@@ -290,7 +331,7 @@ async fn ensure_context(
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
     runtime.contexts.insert(account_key.to_string(), BrowserContext {
-        id, proxy_server, target_id: None, session_id: None,
+        id, proxy_server, target_id: None,
     });
     Ok(json!({"ready":true,"reused":false}))
 }
@@ -376,9 +417,9 @@ async fn verify_session(
     let context = runtime.contexts.get_mut(account_key)
         .ok_or_else(|| "请先创建账号 BrowserContext 并注入 Cookie".to_string())?;
 
-    let (target_id, session_id) = match (&context.target_id, &context.session_id) {
-        (Some(target), Some(session)) => (target.clone(), session.clone()),
-        _ => {
+    let target_id = match &context.target_id {
+        Some(target) => target.clone(),
+        None => {
             let created = cdp_command(port, "Target.createTarget", json!({
                 "url": "https://muse.ai/thread/new",
                 "browserContextId": context.id,
@@ -386,22 +427,15 @@ async fn verify_session(
             })).await?;
             let target = created["targetId"].as_str()
                 .ok_or_else(|| "Chromium 未创建 Muse 页面".to_string())?.to_string();
-            let attached = cdp_command(port, "Target.attachToTarget", json!({
-                "targetId": target, "flatten": true
-            })).await?;
-            let session = attached["sessionId"].as_str()
-                .ok_or_else(|| "Chromium 未附加 Muse 页面".to_string())?.to_string();
             context.target_id = Some(target.clone());
-            context.session_id = Some(session.clone());
-            (target, session)
+            target
         }
     };
-    let _ = target_id;
-    cdp_command_in_session(port, "Page.enable", json!({}), &session_id).await?;
-    cdp_command_in_session(port, "Runtime.enable", json!({}), &session_id).await?;
-    cdp_command_in_session(port, "Page.navigate", json!({
+    cdp_command_for_target(port, &target_id, "Page.enable", json!({})).await?;
+    cdp_command_for_target(port, &target_id, "Runtime.enable", json!({})).await?;
+    cdp_command_for_target(port, &target_id, "Page.navigate", json!({
         "url": "https://muse.ai/thread/new"
-    }), &session_id).await?;
+    })).await?;
 
     const INSPECT: &str = r#"(() => {
         const body = (document.body?.innerText || '').toLowerCase();
@@ -419,7 +453,7 @@ async fn verify_session(
             "expression": INSPECT,
             "returnByValue": true,
             "awaitPromise": true
-        }), &session_id).await?;
+        }), &target_id).await?;
         let raw = evaluated["result"]["result"]["value"].as_str().unwrap_or("{}");
         let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         if state["ready"].as_bool() == Some(true) {
