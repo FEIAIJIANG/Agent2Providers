@@ -24,6 +24,7 @@ const OP_BROWSER_STOP: &str = "browser.stop";
 const OP_CONTEXT_ENSURE: &str = "context.ensure";
 const OP_CONTEXT_DISPOSE: &str = "context.dispose";
 const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
+const OP_SESSION_VERIFY: &str = "session.verify";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -40,6 +41,8 @@ struct BrowserRuntime {
 struct BrowserContext {
     id: String,
     proxy_server: Option<String>,
+    target_id: Option<String>,
+    session_id: Option<String>,
 }
 
 impl BrowserRuntime {
@@ -219,6 +222,18 @@ fn proxy_server_from_host(
 }
 
 async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, String> {
+    cdp_command_inner(port, method, params, None).await
+}
+
+async fn cdp_command_in_session(
+    port: u16, method: &str, params: Value, session_id: &str,
+) -> Result<Value, String> {
+    cdp_command_inner(port, method, params, Some(session_id)).await
+}
+
+async fn cdp_command_inner(
+    port: u16, method: &str, params: Value, session_id: Option<&str>,
+) -> Result<Value, String> {
     let client = reqwest::Client::builder().no_proxy()
         .timeout(Duration::from_secs(4)).build()
         .map_err(|_| "无法创建本机 CDP 客户端".to_string())?;
@@ -234,7 +249,9 @@ async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, St
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
         .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
         .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
-    socket.send(Message::Text(json!({"id":1,"method":method,"params":params}).to_string().into()))
+    let mut command = json!({"id":1,"method":method,"params":params});
+    if let Some(session_id) = session_id { command["sessionId"] = json!(session_id); }
+    socket.send(Message::Text(command.to_string().into()))
         .await.map_err(|_| "发送 CDP 命令失败".to_string())?;
     let response = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
@@ -272,7 +289,9 @@ async fn ensure_context(
     let result = cdp_command(runtime.port, "Target.createBrowserContext", params).await?;
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
-    runtime.contexts.insert(account_key.to_string(), BrowserContext { id, proxy_server });
+    runtime.contexts.insert(account_key.to_string(), BrowserContext {
+        id, proxy_server, target_id: None, session_id: None,
+    });
     Ok(json!({"ready":true,"reused":false}))
 }
 
@@ -345,6 +364,82 @@ async fn set_context_cookies(
     Ok(json!({ "applied": true, "cookieCount": count }))
 }
 
+async fn verify_session(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+    let port = runtime.port;
+    let context = runtime.contexts.get_mut(account_key)
+        .ok_or_else(|| "请先创建账号 BrowserContext 并注入 Cookie".to_string())?;
+
+    let (target_id, session_id) = match (&context.target_id, &context.session_id) {
+        (Some(target), Some(session)) => (target.clone(), session.clone()),
+        _ => {
+            let created = cdp_command(port, "Target.createTarget", json!({
+                "url": "https://muse.ai/thread/new",
+                "browserContextId": context.id,
+                "background": false
+            })).await?;
+            let target = created["targetId"].as_str()
+                .ok_or_else(|| "Chromium 未创建 Muse 页面".to_string())?.to_string();
+            let attached = cdp_command(port, "Target.attachToTarget", json!({
+                "targetId": target, "flatten": true
+            })).await?;
+            let session = attached["sessionId"].as_str()
+                .ok_or_else(|| "Chromium 未附加 Muse 页面".to_string())?.to_string();
+            context.target_id = Some(target.clone());
+            context.session_id = Some(session.clone());
+            (target, session)
+        }
+    };
+    let _ = target_id;
+    cdp_command_in_session(port, "Page.enable", json!({}), &session_id).await?;
+    cdp_command_in_session(port, "Runtime.enable", json!({}), &session_id).await?;
+    cdp_command_in_session(port, "Page.navigate", json!({
+        "url": "https://muse.ai/thread/new"
+    }), &session_id).await?;
+
+    const INSPECT: &str = r#"(() => {
+        const body = (document.body?.innerText || '').toLowerCase();
+        const login = /log in|sign in|create an account|登录|use another account/.test(body);
+        const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
+        const hydrated = !hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated';
+        const composer = document.querySelector('textarea');
+        const connecting = body.includes('connecting...');
+        const ready = document.readyState === 'complete' && !!composer && !composer.disabled && hydrated && !connecting;
+        return JSON.stringify({ready, login, connecting, hasComposer: !!composer, hydrated, url: location.origin + location.pathname});
+    })()"#;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let evaluated = cdp_command_in_session(port, "Runtime.evaluate", json!({
+            "expression": INSPECT,
+            "returnByValue": true,
+            "awaitPromise": true
+        }), &session_id).await?;
+        let raw = evaluated["result"]["result"]["value"].as_str().unwrap_or("{}");
+        let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+        if state["ready"].as_bool() == Some(true) {
+            return Ok(json!({"status":"authenticated","authenticated":true,"pageReady":true}));
+        }
+        if state["login"].as_bool() == Some(true) {
+            return Ok(json!({"status":"logged_out","authenticated":false,"pageReady":true}));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(json!({
+                "status":"indeterminate",
+                "authenticated":false,
+                "pageReady":false,
+                "connecting":state["connecting"].as_bool().unwrap_or(false)
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
 async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let mut slot = browser.lock().await;
@@ -374,7 +469,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY],
         })]
     }
 
@@ -423,6 +518,13 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
+                }
+                OP_SESSION_VERIFY => {
+                    let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
+                    if fields.len() != 1 { return Err("登录验证只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    verify_session(&self.browser, key).await
                 }
                 OP_CONTEXT_SET_COOKIES => {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
