@@ -277,9 +277,15 @@ async fn ensure_context(
 }
 
 
-fn validate_cookie_map(value: &Value) -> Result<Vec<Value>, String> {
+fn validate_cookie_map(value: &Value, expires: Option<&Value>) -> Result<Vec<Value>, String> {
     let map = value.as_object().ok_or_else(|| "Cookie 必须是名称和值组成的对象".to_string())?;
     if map.is_empty() || map.len() > 128 { return Err("Cookie 数量超出允许范围".to_string()); }
+    let expiry_map = expires.and_then(Value::as_object);
+    if expiry_map.is_some_and(|items| items.len() > 128) {
+        return Err("Cookie 过期时间数量超出允许范围".to_string());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_err(|_| "系统时间无效，无法校验 Cookie 过期时间".to_string())?.as_secs() as i64;
     let mut cookies = Vec::with_capacity(map.len());
     let mut has_session = false;
     for (name, raw) in map {
@@ -290,16 +296,31 @@ fn validate_cookie_map(value: &Value) -> Result<Vec<Value>, String> {
             || value.bytes().any(|b| b.is_ascii_control() || b == b';') {
             return Err("Cookie 名称或值不符合安全限制".to_string());
         }
+        let expiry = expiry_map.and_then(|items| items.get(name)).and_then(Value::as_i64);
+        if expiry.is_some_and(|value| value <= now + 60) {
+            if name == "hatch_sess" {
+                return Err("必需的 hatch_sess Cookie 已过期".to_string());
+            }
+            continue;
+        }
+        if expiry.is_some_and(|value| value > now + 10 * 365 * 24 * 60 * 60) {
+            return Err("Cookie 过期时间超出允许范围".to_string());
+        }
         if name == "hatch_sess" { has_session = true; }
-        cookies.push(json!({
+        let mut cookie = json!({
             "name": name,
             "value": value,
-            "url": "https://muse.ai/",
+            "domain": ".muse.ai",
+            "path": "/",
             "secure": true,
             "httpOnly": true
-        }));
+        });
+        if let Some(expiry) = expiry {
+            cookie["expires"] = json!(expiry);
+        }
+        cookies.push(cookie);
     }
-    if !has_session { return Err("Cookie 缺少必需的 hatch_sess".to_string()); }
+    if !has_session { return Err("Cookie 缺少必需的有效 hatch_sess".to_string()); }
     Ok(cookies)
 }
 
@@ -307,9 +328,10 @@ async fn set_context_cookies(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
     cookie_value: &Value,
+    expires: Option<&Value>,
 ) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
-    let cookies = validate_cookie_map(cookie_value)?;
+    let cookies = validate_cookie_map(cookie_value, expires)?;
     let count = cookies.len();
     let mut slot = browser.lock().await;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
@@ -404,11 +426,12 @@ impl Provider for MuseRuntimeProvider {
                 }
                 OP_CONTEXT_SET_COOKIES => {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
-                    if fields.len() != 2 { return Err("Cookie 操作只接受宿主账号绑定和 cookies".to_string()); }
+                    if fields.len() != 3 { return Err("Cookie 操作只接受宿主账号绑定、cookies 和 expires".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let cookies = fields.get("cookies").ok_or_else(|| "缺少 Cookie".to_string())?;
-                    set_context_cookies(&self.browser, key, cookies).await
+                    let expires = fields.get("expires").ok_or_else(|| "缺少 Cookie 过期时间映射".to_string())?;
+                    set_context_cookies(&self.browser, key, cookies, Some(expires)).await
                 }
                 _ => Err(format!("不支持的 Muse Runtime 操作：{operation}")),
             }
@@ -489,15 +512,16 @@ mod tests {
 
     #[test]
     fn cookie_injection_requires_hatch_session_and_rejects_controls() {
-        let missing = validate_cookie_map(&json!({"theme":"dark"}));
+        let missing = validate_cookie_map(&json!({"theme":"dark"}), None);
         assert!(missing.is_err());
-        let invalid = validate_cookie_map(&json!({"hatch_sess":"session\nforged"}));
+        let invalid = validate_cookie_map(&json!({"hatch_sess":"session\nforged"}), None);
         assert!(invalid.is_err());
-        let valid = validate_cookie_map(&json!({"hatch_sess":"secret-value","theme":"dark"}));
+        let valid = validate_cookie_map(&json!({"hatch_sess":"secret-value","theme":"dark"}), None);
         assert!(valid.is_ok());
         if let Ok(cookies) = valid {
             assert_eq!(cookies.len(), 2);
-            assert_eq!(cookies[0]["url"], "https://muse.ai/");
+            assert_eq!(cookies[0]["domain"], ".muse.ai");
+            assert_eq!(cookies[0]["path"], "/");
         }
     }
 
@@ -540,6 +564,19 @@ mod tests {
         let _ = stop_browser(&browser).await;
 
         assert!(isolated, "Chromium BrowserContexts must not share Muse session Cookies");
+    }
+
+    #[test]
+    fn cookie_expirations_are_preserved_and_expired_session_is_rejected() {
+        let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 86400;
+        let expires = json!({"hatch_sess":future});
+        let cookies = validate_cookie_map(&json!({"hatch_sess":"session-value"}), Some(&expires))
+            .expect("future expiry should be preserved");
+        assert_eq!(cookies[0]["domain"], ".muse.ai");
+        assert_eq!(cookies[0]["expires"], future);
+
+        let expired = json!({"hatch_sess":1});
+        assert!(validate_cookie_map(&json!({"hatch_sess":"session-value"}), Some(&expired)).is_err());
     }
 
     #[test]
