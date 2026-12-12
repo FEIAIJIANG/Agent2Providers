@@ -178,7 +178,7 @@ Runtime 必须做到：
 
 当前开发优先级已调整为管理能力，不以跨平台安装包和发布交付为阶段目标。
 
-Muse Provider 现提供两个受宿主账号上下文约束的管理动作：`account.summary` 返回当前账号启用状态、脱敏账号投影和 hatch_sess 是否存在（不返回 Cookie 值）；`account.rename` 只重命名当前 Muse 账号，并使用账号锁与 `account.update` CAS 同步写入 secret/public。名称限制为 1–64 个可见字符。该动作不提供跨账号枚举或批量修改；批量启停仍由 Agent2API 通用账号管理界面负责，避免 WASM 插件绕过宿主账号选择边界。\n\nMuse Provider 新增 `tasks.v1` 维护任务声明：
+Muse 图片生成和编辑现在会向当前账号的加密 secret 写入一份有界活动历史：最多保留最近 50 条，记录时间、生成/编辑类型、完成状态、提示词前 240 个字符、MIME 和字节数；不保存 Cookie、不保存图片字节，也不将临时资源句柄冒充永久媒体链接。管理动作 `media.history.list` 返回脱敏历史，`media.history.clear` 清除活动索引但不会删除已返回给调用方的宿主资源。插件维护面板新增手动任务 `查看 Muse 图片生成历史`，默认不自动运行。若需要可跨重启浏览/下载的真正媒体库，仍需 Agent2API 宿主增加持久化媒体字节存储、授权读取与清理接口。\n\nMuse Provider 现提供两个受宿主账号上下文约束的管理动作：`account.summary` 返回当前账号启用状态、脱敏账号投影和 hatch_sess 是否存在（不返回 Cookie 值）；`account.rename` 只重命名当前 Muse 账号，并使用账号锁与 `account.update` CAS 同步写入 secret/public。名称限制为 1–64 个可见字符。该动作不提供跨账号枚举或批量修改；批量启停仍由 Agent2API 通用账号管理界面负责，避免 WASM 插件绕过宿主账号选择边界。\n\nMuse Provider 新增 `tasks.v1` 维护任务声明：
 - `检查 Muse 浏览器运行环境`：只读检查 Chromium 是否可发现、浏览器进程是否运行、当前账号是否已有隔离上下文、账号代理模式（proxy/direct/not_configured；不泄露代理地址/凭据），以及临时上传/媒体句柄是否残留。
 - `刷新 Muse Cookie 会话`：同样出现在插件管理面板，可手动刷新并 CAS 写回 Muse 实际返回的 Cookie。
 - 两项任务默认关闭自动执行，用户可以手动点「立即执行」；也可以自行启用每日维护。
