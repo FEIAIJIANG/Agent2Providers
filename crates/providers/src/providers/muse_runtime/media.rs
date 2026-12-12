@@ -7,6 +7,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
+const VIDEO_GENERATION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CHUNK_BYTES: u64 = 48 * 1024;
 static NEXT_MEDIA_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -405,6 +407,200 @@ pub(super) async fn generate_image(
     cleanup_result?;
     prepared["generated"] = json!(true);
     Ok(prepared)
+}
+
+async fn video_sources(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Vec<String>, String> {
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let expression = r#"JSON.stringify((() => {
+        const roots = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
+        const sources = [];
+        for (const root of roots) for (const video of root.querySelectorAll('video')) {
+            const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+            if (src && !sources.includes(src)) sources.push(src);
+        }
+        return sources;
+    })())"#;
+    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":expression,"returnByValue":true
+    })).await?;
+    let value = evaluated["result"]["value"].as_str().unwrap_or("[]");
+    serde_json::from_str::<Vec<String>>(value)
+        .map_err(|_| "Muse 视频附件列表格式无效".to_string())
+}
+
+async fn wait_for_new_video(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    baseline: &[String],
+) -> Result<(), String> {
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let baseline = serde_json::to_string(baseline).map_err(|_| "视频来源列表编码失败".to_string())?;
+    let expression = format!(r#"JSON.stringify((() => {{
+        const baseline = {baseline};
+        const roots = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
+        const videos = roots.flatMap(root => [...root.querySelectorAll('video')]);
+        const ready = videos.some(video => {{
+            const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+            return !!src && !baseline.includes(src) && video.readyState >= 2
+                && video.videoWidth > 0 && video.videoHeight > 0;
+        }});
+        const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]')]
+            .some(element => element.getClientRects().length > 0);
+        return {{ready,stop}};
+    }})())"#);
+    let deadline = tokio::time::Instant::now() + VIDEO_GENERATION_TIMEOUT;
+    loop {
+        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":expression,"returnByValue":true
+        })).await?;
+        let state = evaluated["result"]["value"].as_str()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .unwrap_or_else(|| json!({}));
+        if state["ready"] == true && state["stop"] != true { return Ok(()); }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("等待 Muse 视频生成超时；未重新提交请求".to_string());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub(super) async fn generate_video(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    prompt: &str,
+    duration_seconds: u64,
+    aspect_ratio: &str,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) || prompt.trim().is_empty() || prompt.len() > 32 * 1024 - 256 {
+        return Err("视频提示词为空、过长或账号标识无效".to_string());
+    }
+    if !(1..=60).contains(&duration_seconds) {
+        return Err("视频时长必须在 1 至 60 秒之间".to_string());
+    }
+    if aspect_ratio.len() > 16 || !matches!(aspect_ratio, "16:9" | "9:16" | "1:1" | "4:3" | "3:4") {
+        return Err("视频宽高比不受支持".to_string());
+    }
+    let baseline = video_sources(browser, account_key).await?;
+    let message = format!(
+        "Generate a video clip. Create the video itself rather than only describing it. \
+         Preferred duration: {duration_seconds} seconds. Preferred aspect ratio: {aspect_ratio}. \
+         Video prompt: {prompt}"
+    );
+    if let Err(error) = submit_image_prompt(browser, account_key, &message).await {
+        let _ = clear_uploads(browser, account_key).await;
+        return Err(error);
+    }
+    if let Err(error) = wait_for_new_video(browser, account_key, &baseline).await {
+        let _ = clear_uploads(browser, account_key).await;
+        return Err(error);
+    }
+    let prepared = prepare_latest_video(browser, account_key).await;
+    let cleanup = clear_uploads(browser, account_key).await;
+    let mut prepared = prepared?;
+    cleanup?;
+    prepared["generated"] = json!(true);
+    Ok(prepared)
+}
+
+pub(super) async fn prepare_latest_video(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
+        if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "请先创建该账号的 Muse BrowserContext".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    let media_id = format!("muse-video-{}", NEXT_MEDIA_ID.fetch_add(1, Ordering::Relaxed));
+    let expression = format!(r#"(async () => {{
+        const mediaId = {};
+        const roots = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')];
+        const videos = roots.flatMap(root => [...root.querySelectorAll('video')]);
+        const video = videos[videos.length - 1];
+        if (!video) return JSON.stringify({{ok:false,reason:'video_not_found'}});
+        const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+        let safeSource = src.startsWith('blob:');
+        if (src.startsWith('https://')) {{
+            try {{
+                const host = new URL(src).hostname.toLowerCase();
+                safeSource = host === 'muse.ai' || host.endsWith('.muse.ai');
+            }} catch (_) {{ safeSource = false; }}
+        }}
+        if (!safeSource) return JSON.stringify({{ok:false,reason:'unsupported_media_source'}});
+        const response = await fetch(src);
+        if (!response.ok) return JSON.stringify({{ok:false,reason:'media_fetch_failed'}});
+        const blob = await response.blob();
+        const mime = (blob.type || video.getAttribute('type') || video.querySelector('source')?.type || '')
+            .toLowerCase().split(';')[0];
+        if (!['video/mp4','video/webm','video/quicktime'].includes(mime))
+            return JSON.stringify({{ok:false,reason:'unsupported_media_type'}});
+        if (!blob.size || blob.size > {}) return JSON.stringify({{ok:false,reason:'media_size_limit'}});
+        const head = new Uint8Array(await blob.slice(0,16).arrayBuffer());
+        const ascii = bytes => String.fromCharCode(...bytes);
+        const mp4 = head.length >= 12 && ascii(head.slice(4,8)) === 'ftyp';
+        const webm = head.length >= 4 && head[0] === 0x1a && head[1] === 0x45
+            && head[2] === 0xdf && head[3] === 0xa3;
+        if (!mp4 && !webm) return JSON.stringify({{ok:false,reason:'invalid_video_signature'}});
+        window.__agent2apiMuseMedia = {{id:mediaId,blob}};
+        return JSON.stringify({{ok:true,mime,size:blob.size}});
+    }})()"#,
+        serde_json::to_string(&media_id).map_err(|_| "无法生成视频句柄".to_string())?,
+        MAX_VIDEO_BYTES
+    );
+    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":expression,"returnByValue":true,"awaitPromise":true
+    })).await?;
+    let state = evaluated["result"]["value"].as_str()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .unwrap_or_else(|| json!({}));
+    if state["ok"] != true {
+        return Err(match state["reason"].as_str() {
+            Some("video_not_found") => "Muse 页面尚无助手视频附件".to_string(),
+            Some("unsupported_media_source") => "Muse 视频来源不受支持".to_string(),
+            Some("media_fetch_failed") => "无法从 Muse 页面读取视频".to_string(),
+            Some("unsupported_media_type") => "Muse 返回了不支持的视频格式".to_string(),
+            Some("media_size_limit") => "视频超过 512 MiB 安全上限".to_string(),
+            Some("invalid_video_signature") => "Muse 视频文件签名无效".to_string(),
+            _ => "Muse 视频资源准备失败".to_string(),
+        });
+    }
+    let mime = state["mime"].as_str().ok_or_else(|| "视频 MIME 类型缺失".to_string())?;
+    let size = state["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_VIDEO_BYTES)
+        .ok_or_else(|| "视频长度无效".to_string())?;
+    {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
+        if context.target_id.as_deref() != Some(target_id.as_str()) {
+            return Err("Muse 页面在准备视频期间发生变化".to_string());
+        }
+        context.media = Some(MediaHandle { id:media_id.clone(), mime:mime.to_string(), size });
+    }
+    Ok(json!({"media_id":media_id,"mime":mime,"size":size,"chunk_bytes":MAX_CHUNK_BYTES}))
 }
 
 pub(super) async fn prepare_latest_image(
