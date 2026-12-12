@@ -1,7 +1,7 @@
 {
   "id": "agent2api-wasm-muse",
   "name": "Muse2API",
-  "description": "Muse 账号管理、Cookie 导入与刷新、登录状态检查、隔离 Chromium Runtime 和图片生成/编辑；真实账号验收仍待完成。",
+  "description": "Muse 账号管理、Cookie 导入与刷新、登录状态检查、隔离 Chromium Runtime、图片生成/编辑和宿主持久化媒体库；真实账号验收仍待完成。",
   "version": "0.1.0",
   "protocol": 1,
   "provider_category": "agent",
