@@ -135,7 +135,7 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
     let mime = media["mime"].as_str().unwrap_or("");
     let size = media["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_VIDEO_BYTES)
         .ok_or_else(|| Error::http(413, "视频超过 64 MiB 的宿主持久化上传上限"))?;
-    if !matches!(mime, "video/mp4" | "video/webm" | "video/quicktime") {
+    if !matches!(mime, "video/mp4" | "video/webm") {
         return Err(Error::http(502, "Muse 返回了不支持的视频格式"));
     }
 
