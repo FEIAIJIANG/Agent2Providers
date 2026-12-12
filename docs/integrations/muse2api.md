@@ -123,7 +123,7 @@ Runtime 必须做到：
 
 账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号尚未实现；在线会话验证与 Cookie 自动轮换/CAS 写回代码已实现。Provider 已声明 `refresh=true` 并提供 `token.refresh`；`token.expiring` 对无可靠过期时间的 Cookie 返回 false，避免后台反复刷新。仍需确认 Agent2API 账号页的刷新入口能触发该方法，并完成真实 Muse 账号验收。
 
-新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）、`browser.stop`、`context.ensure` / `context.dispose`（按宿主账号绑定管理 BrowserContext），以及 `context.set_cookies`（只接受 Cookie map，强制 `hatch_sess`，将 Cookie 设置到对应 BrowserContext 的 `https://muse.ai/` URL scope）、`session.verify`、`context.get_cookies`。Cookie 值不会出现在普通诊断返回值中。新增 `chat.send` 原生操作：只在已验证的账号页面中，使用固定 Muse 页面和固定 DOM 选择器提交文本，等待新 assistant bubble 稳定后返回有界文本；不接受任意 URL、任意 CDP 方法或任意 JavaScript。新增受限图片生成 helper `media.generate_image`：记录本次前的附件来源，向当前账号 Muse 页面提交图片提示词，等待助手回答结束并确认出现本次新图片附件，再建立媒体句柄。结果读取使用 `media.prepare_latest_image`（只接受当前页面助手附件，限制 blob 或 muse.ai HTTPS 子域来源、MIME 白名单和 32 MiB 大小）、`media.read_chunk`（每块最多 48 KiB）及 `media.clear`。这些操作均由宿主强制绑定当前账号。当前仍只是原生 helper/admin action，**没有接入 OpenAI Images HTTP API、图片编辑/参考素材上传或宿主持久化资源 API**；真实 Muse 图片生成尚未验收，`images` capability 保持关闭。WASM 已新增 `conversation` 适配器：把 system/developer/user/assistant 文本消息整理为单次 Muse 页面提示，调用受限 helper 后输出 OpenAI Chat Completions SSE 外壳。当前回复先在浏览器端完整生成，再以 SSE 分块回传，**不是上游实时 token streaming**；工具调用、多模态、跨请求会话状态均未支持。`chat=false` 仍保持关闭，直到真实 Muse 账号端到端验收和宿主流式协议验证完成。Agent2API 集成分支对 context 与 chat 操作移除插件传入的 account_key，改用宿主调用上下文的 account ID；Agent2Providers helper 只接受 host_account_id。宿主和 Provider 的 chat helper 新增测试正在 CI 验证。代理配置已接入宿主投影与 BrowserContext 代理路由；认证代理与系统代理出口仍 fail-closed。
+新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）、`browser.stop`、`context.ensure` / `context.dispose`（按宿主账号绑定管理 BrowserContext），以及 `context.set_cookies`（只接受 Cookie map，强制 `hatch_sess`，将 Cookie 设置到对应 BrowserContext 的 `https://muse.ai/` URL scope）、`session.verify`、`context.get_cookies`。Cookie 值不会出现在普通诊断返回值中。新增 `chat.send` 原生操作：只在已验证的账号页面中，使用固定 Muse 页面和固定 DOM 选择器提交文本，等待新 assistant bubble 稳定后返回有界文本；不接受任意 URL、任意 CDP 方法或任意 JavaScript。新增受限图片生成 helper `media.generate_image`：记录本次前的附件来源，向当前账号 Muse 页面提交图片提示词，等待助手回答结束并确认出现本次新图片附件，再建立媒体句柄。结果读取使用 `media.prepare_latest_image`（只接受当前页面助手附件，限制 blob 或 muse.ai HTTPS 子域来源、MIME 白名单和 32 MiB 大小）、`media.read_chunk`（每块最多 48 KiB）及 `media.clear`。这些操作均由宿主强制绑定当前账号。已接入 Agent2API 的 `images.generate` 方法：WASM 逐块从浏览器读取图片，再写入宿主 `resources.v1` 资源句柄，响应由宿主 Images 管线归一化；单次 `n=1`，编辑仍关闭。真实 Muse 图片生成尚未验收，不能把模拟 Chromium 测试当作真实上游验收。WASM 已新增 `conversation` 适配器：把 system/developer/user/assistant 文本消息整理为单次 Muse 页面提示，调用受限 helper 后输出 OpenAI Chat Completions SSE 外壳。当前回复先在浏览器端完整生成，再以 SSE 分块回传，**不是上游实时 token streaming**；工具调用、多模态、跨请求会话状态均未支持。`chat=false` 仍保持关闭，直到真实 Muse 账号端到端验收和宿主流式协议验证完成。Agent2API 集成分支对 context 与 chat 操作移除插件传入的 account_key，改用宿主调用上下文的 account ID；Agent2Providers helper 只接受 host_account_id。宿主和 Provider 的 chat helper 新增测试正在 CI 验证。代理配置已接入宿主投影与 BrowserContext 代理路由；认证代理与系统代理出口仍 fail-closed。
 
 原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展测试与全量原生 Provider 包编译通过 run 48928806039；WASM capability/action 检查通过 run 48928777102。
 
@@ -140,7 +140,7 @@ Runtime 必须做到：
 | 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | `.muse.ai` 域作用域、过期时间保留、过期 hatch_sess 拒绝；真实 Chrome 双账号 Cookie jar 隔离测试通过（run 48933882811）；Muse 登录态尚未验证 |
 | 每账号 HTTP / SOCKS5 代理 | 宿主代理投影 + CDP `proxyServer` | 真实 Chrome 本地代理路由测试通过；目前仅无认证 HTTP/SOCKS5 和显式直连；认证/系统代理 fail-closed |
 | Muse 页面文本提交/回复读取 | 原生 `chat.send` 固定 CDP 流程 | 已实现受限 helper；真实 Muse 登录验收待完成 |
-| 图片生成 helper | `media.generate_image` | 已实现受限页面提示词提交、检测本次新附件、读取 Blob 分块；模拟 Chromium 集成测试待 CI；未接入 Images HTTP API，真实 Muse 验收待做 |\n| 图片结果读取 | `media.prepare_latest_image` + `media.read_chunk` + `media.clear` | 账号绑定的 Blob 分块提取已实现（单块 48 KiB，单图 32 MiB）；宿主持久化资源 API 未实现 |\n| 图片编辑 / 参考素材上传 | Muse 页面素材上传流程 + 宿主资源 API | 待实现 |
+| OpenAI Images 生成 | `images.generate` + `images.v1` | 已接入宿主 Images 管线；逻辑模型 `muse-image`；当前仅 `n=1`；真实 Muse 账号验收待做 |\n| 图片结果传输 | `media.prepare_latest_image` + `media.read_chunk` + `media.clear` + `resources.v1` | 浏览器 Blob 每块 48 KiB，写入宿主资源句柄，单图上限 32 MiB；模拟 Chromium 测试待 CI |\n| 图片编辑 / 参考素材上传 | Muse 页面素材上传流程 + 宿主资源 API | 待实现 |
 | Videos / 状态 / 取消 / 取片 | 新增 `provider.media-tasks.v1` | 宿主协议阻塞 |
 | Session 检查 / Cookie 轮换 / VM 唤醒 | helper 真实执行并 CAS 写回 | Session 检查与 CAS 写回代码已实现；显式刷新能力已声明，仍待宿主 UI 实际触发与真实 Muse 账号验收；VM 唤醒未实现 |
 | Chrome Cookie 导入扩展 | 授权桌面流程或跨端粘贴导入 | 待设计 |
@@ -166,7 +166,7 @@ Runtime 必须做到：
 - 完成首字节、结束标记、超时、取消和账号隔离测试。
 
 ### Phase 3 — 图片与视频
-- 已实现受限 `media.generate_image` helper（提示词提交、检测本次新增图片附件）及 48 KiB Blob 分块读取；下一步完成 CI 与真实 Muse 验收，再接 OpenAI Images HTTP API、宿主持久化资源句柄/下载和编辑素材上传。
+- 已接入 OpenAI Images 生成路由，使用 `images.v1` 和宿主 `resources.v1` 资源句柄；下一步完成 CI、真实 Muse 账号验收、图像尺寸/质量参数策略和编辑参考素材上传。
 - 设计并实现 `provider.media-tasks.v1`，再接视频提交、轮询、取消和 Range 取片。
 
 ### Phase 4 — 管理与跨平台
