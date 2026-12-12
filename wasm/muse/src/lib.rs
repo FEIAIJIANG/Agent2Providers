@@ -167,12 +167,20 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("context.set_cookies") => "context.set_cookies",
                 Some("session.verify") => "session.verify",
                 Some("context.get_cookies") => "context.get_cookies",
+                Some("chat.send") => "chat.send",
                 _ => return Err(Error::unsupported()),
             };
-            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" {
+            let payload = if operation == "context.ensure" || operation == "context.dispose" || operation == "session.verify" || operation == "context.get_cookies" || operation == "chat.send" {
                 let key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
-                json!({"account_key":key})
+                if operation == "chat.send" {
+                    let message = params["payload"]["message"].as_str()
+                        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024)
+                        .ok_or_else(|| Error::new("聊天消息为空或超过 32 KiB 限制"))?;
+                    json!({"account_key":key,"message":message})
+                } else {
+                    json!({"account_key":key})
+                }
             } else if operation == "context.set_cookies" {
                 let account_key = params["payload"]["account_key"].as_str()
                     .ok_or_else(|| Error::new("缺少账号标识参数"))?;
