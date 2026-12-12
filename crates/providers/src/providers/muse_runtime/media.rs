@@ -9,6 +9,234 @@ const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_BYTES: u64 = 48 * 1024;
 static NEXT_MEDIA_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(super) struct UploadHandle {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+    size: u64,
+    offset: u64,
+    mime: String,
+}
+
+pub(super) async fn begin_upload(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    upload_id: &str,
+    mime: &str,
+    size: u64,
+) -> Result<Value, String> {
+    use std::fs::OpenOptions;
+    if !valid_account_key(account_key)
+        || upload_id.is_empty()
+        || upload_id.len() > 64
+        || !upload_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("参考素材上传标识无效".to_string());
+    }
+    if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") || size == 0 || size > 10 * 1024 * 1024 {
+        return Err("参考素材仅支持 PNG/JPEG/WebP，单张不得超过 10 MiB".to_string());
+    }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+    let context = runtime.contexts.get_mut(account_key)
+        .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+    if context.uploads.len() >= 16
+        || context.uploads.values().map(|item| item.size).sum::<u64>().saturating_add(size) > 14 * 1024 * 1024
+    {
+        return Err("参考素材总量超过 16 张或 14 MiB 限制".to_string());
+    }
+    if context.uploads.contains_key(upload_id) {
+        return Err("参考素材上传标识重复".to_string());
+    }
+    let root = runtime.profile_dir.join("muse-uploads");
+    std::fs::create_dir_all(&root).map_err(|_| "无法创建参考素材隔离目录".to_string())?;
+    let dir = root.join(upload_id);
+    std::fs::create_dir(&dir).map_err(|_| "无法创建参考素材临时目录".to_string())?;
+    let extension = match mime { "image/png" => "png", "image/jpeg" => "jpg", _ => "webp" };
+    let path = dir.join(format!("reference.{extension}"));
+    if let Err(_) = OpenOptions::new().write(true).create_new(true).open(&path) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("无法创建参考素材临时文件".to_string());
+    }
+    context.uploads.insert(upload_id.to_string(), UploadHandle {
+        dir, path, size, offset: 0, mime: mime.to_string()
+    });
+    Ok(json!({"upload_id":upload_id,"size":size,"chunk_bytes":MAX_CHUNK_BYTES}))
+}
+
+pub(super) async fn write_upload_chunk(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    upload_id: &str,
+    offset: u64,
+    encoded: &str,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    use std::io::Write;
+    if encoded.is_empty() || encoded.len() > 64 * 1024 {
+        return Err("参考素材分块编码为空或过大".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+        .map_err(|_| "参考素材分块 Base64 无效".to_string())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CHUNK_BYTES {
+        return Err("参考素材分块必须在 1 至 48 KiB 之间".to_string());
+    }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    let context = runtime.contexts.get_mut(account_key)
+        .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+    let upload = context.uploads.get_mut(upload_id)
+        .ok_or_else(|| "参考素材上传句柄不存在".to_string())?;
+    if upload.offset != offset || offset.saturating_add(bytes.len() as u64) > upload.size {
+        return Err("参考素材分块偏移或长度无效".to_string());
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).open(&upload.path)
+        .map_err(|_| "无法写入参考素材临时文件".to_string())?;
+    file.write_all(&bytes).map_err(|_| "参考素材分块写入失败".to_string())?;
+    upload.offset += bytes.len() as u64;
+    Ok(json!({"upload_id":upload_id,"next_offset":upload.offset,"complete":upload.offset==upload.size}))
+}
+
+pub(super) async fn attach_upload(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    upload_id: &str,
+) -> Result<Value, String> {
+    let (port, target_id, path, size, offset) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        let upload = context.uploads.get(upload_id).ok_or_else(|| "参考素材上传句柄不存在".to_string())?;
+        (runtime.port, target, upload.path.clone(), upload.size, upload.offset)
+    };
+    if offset != size {
+        return Err("参考素材尚未完整上传".to_string());
+    }
+    const COUNT: &str = r#"JSON.stringify((() => {
+        const roots = (() => {
+            const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+            const legacy = overlay ? (overlay.closest('form') || overlay.parentElement?.parentElement?.parentElement) : null;
+            if (legacy) return [legacy];
+            const textarea = document.querySelector('textarea');
+            if (!textarea) return [];
+            const form = textarea.closest('form');
+            if (form) return [form];
+            const out = []; let node = textarea.parentElement;
+            for (let i=0;i<4 && node && node!==document.body;i++,node=node.parentElement) out.push(node);
+            return out;
+        })();
+        const rx = /remove\s*attachment|移除附件|删除附件/i;
+        const bubble = '[class*=chat-user-bubble],[class*="group/msg"],[class*=hatch-chat-groupable-bubble]';
+        for (const root of roots) {
+            const count = [...root.querySelectorAll('button[aria-label]')].filter(button =>
+                rx.test(button.getAttribute('aria-label') || '') && !button.closest(bubble)).length;
+            if (count) return count;
+        }
+        return 0;
+    })())"#;
+    let before = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":COUNT,"returnByValue":true
+    })).await?;
+    let before = before["result"]["value"].as_str().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+    cdp_command_for_target(port, &target_id, "DOM.enable", json!({})).await?;
+    let input = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":r#"(() => {
+            const roots = (() => {
+                const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+                const legacy = overlay ? (overlay.closest('form') || overlay.parentElement?.parentElement?.parentElement) : null;
+                if (legacy) return [legacy];
+                const textarea = document.querySelector('textarea');
+                if (!textarea) return [];
+                const form = textarea.closest('form');
+                if (form) return [form];
+                const out = []; let node = textarea.parentElement;
+                for (let i=0;i<4 && node && node!==document.body;i++,node=node.parentElement) out.push(node);
+                return out;
+            })();
+            const inputs = [...document.querySelectorAll('input[type="file"]')];
+            for (const root of roots) {
+                const input = inputs.find(candidate => root.contains(candidate));
+                if (input) return input;
+            }
+            return null;
+        })()"#,
+        "returnByValue":false
+    })).await?;
+    let object_id = input["result"]["result"]["objectId"].as_str()
+        .ok_or_else(|| "Muse 页面找不到参考素材上传控件".to_string())?;
+    cdp_command_for_target(port, &target_id, "DOM.setFileInputFiles", json!({
+        "files":[path.to_string_lossy()],
+        "objectId":object_id
+    })).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let current = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":COUNT,"returnByValue":true
+        })).await?;
+        let count = current["result"]["value"].as_str().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+        if count > before { break; }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = discard_upload(browser, account_key, upload_id).await;
+            return Err("Muse 未确认参考素材已附加".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    discard_upload(browser, account_key, upload_id).await?;
+    Ok(json!({"attached":true}))
+}
+
+async fn discard_upload(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    upload_id: &str,
+) -> Result<(), String> {
+    let dir = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
+        context.uploads.remove(upload_id).map(|upload| upload.dir)
+    };
+    if let Some(dir) = dir { std::fs::remove_dir_all(dir).map_err(|_| "参考素材临时文件清理失败".to_string())?; }
+    Ok(())
+}
+
+pub(super) async fn clear_uploads(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    let (target, dirs) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        (context.target_id.clone(), context.uploads.drain().map(|(_, upload)| upload.dir).collect::<Vec<_>>())
+    };
+    if let Some(target) = target {
+        let (port, _) = {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
+            (runtime.port, ())
+        };
+        let expression = r#"(() => {
+            const rx = /remove\s*attachment|移除附件|删除附件|移除|删除/i;
+            const buttons = [...document.querySelectorAll('button[aria-label]')].filter(button =>
+                rx.test(button.getAttribute('aria-label') || '') &&
+                !button.closest('[class*=chat-user-bubble],[class*="group/msg"]'));
+            buttons.forEach(button => button.click());
+            document.querySelectorAll('input[type="file"]').forEach(input => { input.value = ''; });
+            return buttons.length;
+        })()"#;
+        let _ = cdp_command_for_target(port, &target, "Runtime.evaluate", json!({
+            "expression":expression,"returnByValue":true
+        })).await;
+    }
+    for dir in dirs { let _ = std::fs::remove_dir_all(dir); }
+    Ok(json!({"cleared":true}))
+}
+
 #[derive(Clone)]
 pub(super) struct MediaHandle {
     pub id: String,
