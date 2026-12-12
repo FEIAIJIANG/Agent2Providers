@@ -34,6 +34,9 @@ const OP_MEDIA_GENERATE_IMAGE: &str = "media.generate_image";
 const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
 const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
 const OP_MEDIA_CLEAR: &str = "media.clear";
+
+#[cfg(test)]
+static CHROMIUM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -790,6 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_chromium_keeps_two_account_cookie_jars_isolated() {
+        let _test_guard = CHROMIUM_TEST_LOCK.lock().await;
         if find_chromium().is_none() {
             assert!(std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
                 "CI requested a real Chromium test but no supported browser executable was found");
@@ -886,6 +890,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_chromium_routes_context_through_its_host_selected_proxy() {
+        let _test_guard = CHROMIUM_TEST_LOCK.lock().await;
         if find_chromium().is_none() {
             assert!(std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
                 "CI requested a real Chromium proxy test but no supported browser executable was found");
