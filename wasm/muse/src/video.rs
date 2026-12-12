@@ -189,7 +189,7 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
     if let Err(error) = &result {
         if let Ok(latest) = get_task(task_id) {
             if latest["status"] == "processing" {
-                let _ = advance(&latest, "failed", Some("video_persist_failed"), Some(&error.to_string()));
+                let _ = advance(&latest, "failed", Some("video_persist_failed"), Some(error.message.as_str()));
             } else if latest["status"] == "cancel_pending" {
                 let _ = advance(&latest, "canceled", None, None);
             }
@@ -276,7 +276,7 @@ fn process_task(task: &Value) -> Result<bool> {
                 if latest["status"] == "processing" || latest["status"] == "cancel_pending" {
                     let status = if latest["status"] == "cancel_pending" { "canceled" } else { "failed" };
                     let code = if status == "canceled" { None } else { Some("video_persist_failed") };
-                    let message = if status == "canceled" { None } else { Some(error.message.clone()) };
+                    let message = if status == "canceled" { None } else { Some(error.message.as_str()) };
                     let _ = advance(&latest, status, code, message);
                 }
             }
