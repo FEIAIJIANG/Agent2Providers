@@ -154,6 +154,28 @@ fn refresh_session(params: &Value) -> Result<Value> {
 /// Read-only Muse session verification for account management. It deliberately
 /// does not fetch or rotate cookies; it only records the observed session state
 /// with a compare-and-swap update so a concurrent credential import wins.
+fn check_runtime(params: &Value) -> Result<Value> {
+    let account_key = params["payload"]["account_key"].as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("host-bound-account");
+    let runtime = sdk::native_call("muse.browser.v1", "runtime.check", json!({}))?;
+    let status = sdk::native_call("muse.browser.v1", "runtime.status", json!({"account_key":account_key}))?;
+    let available = runtime["available"] == true;
+    let running = status["running"] == true;
+    Ok(json!({
+        "available":available,
+        "running":running,
+        "contextCount":status["context_count"].as_u64().unwrap_or(0),
+        "accountContext":status["account_context"] == true,
+        "accountProxyConfigured":status["account_proxy_configured"] == true,
+        "pendingUploads":status["pending_uploads"].as_u64().unwrap_or(0),
+        "mediaActive":status["media_active"] == true,
+        "platform":runtime["platform"],
+        "architecture":runtime["architecture"],
+        "status":if !available {"runtime_missing"} else if !running {"browser_stopped"} else {"ready"}
+    }))
+}
+
 fn check_session(params: &Value) -> Result<Value> {
     let account_key = params["payload"]["account_key"].as_str()
         .filter(|value| !value.is_empty())
@@ -491,6 +513,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "tasks.list" => Ok(tasks::list()),
         "tasks.categories" => Ok(tasks::categories()),
         "tasks.run" => tasks::run(&params),
+        "admin.action" if params["action"] == "runtime.diagnostics" => check_runtime(&params),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" if params["action"] == "session.check" => check_session(&params),
         "admin.action" if params["action"] == "media.generate_image" => generate_image(&params),
