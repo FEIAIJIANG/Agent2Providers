@@ -118,7 +118,7 @@ fn browser_session() -> Result<()> {
     sdk::native_call(BROWSER_HELPER, "context.set_cookies", json!({
         "account_key":ACCOUNT_KEY,
         "cookies":cookies,
-        "cookies_exp":expires
+        "expires":expires
     }))?;
     let verified = sdk::native_call(BROWSER_HELPER, "session.verify", json!({"account_key":ACCOUNT_KEY}))?;
     match verified["status"].as_str() {
