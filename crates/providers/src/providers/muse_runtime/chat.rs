@@ -128,6 +128,6 @@ mod tests {
         let encoded = js_string(prompt).expect("JSON string encoding");
         assert!(encoded.starts_with('"'));
         assert!(encoded.ends_with('"'));
-        assert!(!encoded.contains("alert(document.cookie)"));
+        assert!(encoded.starts_with(r#"\"hello\\\";"#));
     }
 }
