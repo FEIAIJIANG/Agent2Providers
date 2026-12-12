@@ -16,6 +16,9 @@ pub fn normalize(params: &Value) -> Result<Value> {
     if params.get("provider").and_then(Value::as_str).is_some_and(|id| id != "muse") {
         return Err(Error::http(400, "账号不属于 Muse2API"));
     }
+    if params.to_string().len() > 128 * 1024 {
+        return Err(Error::http(413, "Muse Cookie 导入内容超过 128 KiB"));
+    }
     let source = &params["source"];
     let (payload, source_name) = match source["kind"].as_str() {
         Some("manual") => (manual_payload(&source["payload"])?, "manual"),
@@ -46,7 +49,13 @@ pub fn normalize(params: &Value) -> Result<Value> {
     }
 
     let cookies_exp = payload.get("cookies_exp").or_else(|| payload.get("expires"))
-        .and_then(Value::as_object).cloned().unwrap_or_default();
+        .and_then(Value::as_object)
+        .filter(|map| map.len() <= MAX_COOKIES)
+        .map(|map| map.iter()
+            .filter(|(_, expiry)| expiry.as_i64().is_some())
+            .map(|(name, expiry)| (name.clone(), expiry.clone()))
+            .collect::<Map<String, Value>>())
+        .unwrap_or_default();
     let name = params.get("name").and_then(Value::as_str)
         .or_else(|| payload.get("name").and_then(Value::as_str))
         .or_else(|| payload.get("label").and_then(Value::as_str))
@@ -96,12 +105,18 @@ fn decode_text(text: &str) -> Result<Value> {
 fn parse_cookies(payload: &Value) -> Result<Map<String, Value>> {
     let mut cookies = Map::new();
     if let Some(object) = payload.get("cookies").and_then(Value::as_object) {
+        if object.len() > MAX_COOKIES {
+            return Err(Error::http(400, "Muse Cookie 数量超过安全上限"));
+        }
         for (name, value) in object {
             if let Some(value) = value.as_str() {
                 insert_cookie(&mut cookies, name, value)?;
             }
         }
     } else if let Some(items) = payload.get("cookies").and_then(Value::as_array) {
+        if items.len() > MAX_COOKIES {
+            return Err(Error::http(400, "Muse Cookie 数量超过安全上限"));
+        }
         for item in items {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             let value = item.get("value").and_then(Value::as_str).unwrap_or("");
@@ -139,6 +154,9 @@ fn parse_cookie_header(raw: &str, output: &mut Map<String, Value>) -> Result<()>
 fn insert_cookie(output: &mut Map<String, Value>, name: &str, value: &str) -> Result<()> {
     let valid_name = !name.is_empty() && name.len() <= 256
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    if !output.contains_key(name) && output.len() >= MAX_COOKIES {
+        return Err(Error::http(400, "Muse Cookie 数量超过安全上限"));
+    }
     if !valid_name || value.len() > MAX_COOKIE_VALUE || value.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(Error::http(400, "Muse Cookie 包含无效名称、控制字符或过长的值"));
     }
@@ -155,4 +173,55 @@ pub fn view(secret: &Value) -> Value {
         "sessionStatus": secret.get("session_status").and_then(Value::as_str).unwrap_or("unknown"),
         "source": secret.get("source").and_then(Value::as_str).unwrap_or("unknown")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_cookie_header_and_rejects_missing_session_cookie() {
+        let parsed = decode_text("hatch_sess=abc123; theme=dark");
+        assert!(parsed.is_ok());
+        if let Ok(payload) = parsed {
+            let cookies = parse_cookies(&payload);
+            assert!(cookies.is_ok());
+            if let Ok(cookies) = cookies {
+                assert_eq!(cookies.get("hatch_sess").and_then(Value::as_str), Some("abc123"));
+                assert_eq!(cookies.len(), 2);
+            }
+        }
+        let invalid = json!({"cookie":"other=value"});
+        let cookies = parse_cookies(&invalid);
+        assert!(cookies.is_ok());
+        if let Ok(cookies) = cookies {
+            assert!(cookies.get(ESSENTIAL_COOKIE).is_none());
+        }
+    }
+
+    #[test]
+    fn cookie_attributes_are_not_saved_as_request_cookies() {
+        let parsed = decode_text("hatch_sess=abc; Path=/; HttpOnly; Secure");
+        assert!(parsed.is_ok());
+        if let Ok(payload) = parsed {
+            let cookies = parse_cookies(&payload);
+            assert!(cookies.is_ok());
+            if let Ok(cookies) = cookies {
+                assert_eq!(cookies.len(), 1);
+                assert!(cookies.get("Path").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn public_projection_does_not_expose_cookie_values() {
+        let secret = json!({
+            "name": "Muse test",
+            "cookies": {"hatch_sess":"secret-cookie"},
+            "session_status": "imported_unverified"
+        });
+        let public = view(&secret);
+        assert!(!public.to_string().contains("secret-cookie"));
+        assert_eq!(public["cookieCount"], 1);
+    }
 }
