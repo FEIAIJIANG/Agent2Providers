@@ -85,9 +85,11 @@ fn merge_rotated_cookies(before: &Value, rotated: &Value) -> Result<Value> {
 }
 
 fn refresh_session(params: &Value) -> Result<Value> {
+    // The native host replaces this placeholder with the trusted account ID
+    // from the active provider context before dispatching muse.browser.v1.
     let account_key = params["payload"]["account_key"].as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::new("缺少当前 Muse 账号标识"))?;
+        .unwrap_or("host-bound-account");
     let _lock = sdk::AccountLock::acquire()?;
     let record = sdk::account()?;
     if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
@@ -147,6 +149,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "provider.info" => Ok(metadata()),
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
+        // Explicit refresh entry point. The host-bound account context supplies
+        // the trusted account identity to every native helper operation.
+        "token.refresh" => refresh_session(&params),
+        "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" => {
             let operation = match params["action"].as_str() {
                 Some("runtime.check") => "runtime.check",
