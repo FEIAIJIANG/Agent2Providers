@@ -120,7 +120,11 @@ Runtime 必须做到：
 - `src/lib.rs`：Provider 入口，明确关闭 chat / images / videos 能力；
 - `src/account.rs`：本地 Cookie 字符串 / JSON / Base64 文本导入，要求 `hatch_sess`，限制大小与数量，公开视图不回显 Cookie。
 
-账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号、在线验证和 Cookie 自动轮换仍未实现。\n\n新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）和 `browser.stop`（停止进程并清理 profile）；Provider shutdown 同样回收运行时。WASM 的 `admin.action` 可经 `native_call` 调用这三项操作。Helper 不接受自定义启动参数，也不回传本机完整路径。\n\n原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展的 CI 正在运行；此前 WASM capability/action 检查通过 run 48928777102。
+账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号、在线验证和 Cookie 自动轮换仍未实现。
+
+新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）和 `browser.stop`（停止进程并清理 profile）；Provider shutdown 同样回收运行时。WASM 的 `admin.action` 可经 `native_call` 调用这三项操作。Helper 不接受自定义启动参数，也不回传本机完整路径。
+
+原生 Helper 首个版本的单元测试和全量 Provider 包编译已通过 CI：run 48928508699。Chromium 生命周期扩展的 CI 正在运行；此前 WASM capability/action 检查通过 run 48928777102。
 
 ## 6. 功能迁移矩阵
 
@@ -129,7 +133,8 @@ Runtime 必须做到：
 | Cookie 手工 / 文件导入 | WASM account.normalize | 已通过单元测试与 wasm32 编译检查；尚未端到端验收 |
 | Cookie secret 与脱敏 public | Agent2API 加密账号存储 | 已接入接口形态，未运行验收 |
 | 多账号与标签、启停、删除 | Agent2API 通用账号 UI | 可复用，待端到端验证 |
-| Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已提交，待 CI 验证 |\n| 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 待实现 |
+| Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
+| Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已提交，扩展 CI 验证中 |\n| 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 待实现 |
 | 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
@@ -146,10 +151,11 @@ Runtime 必须做到：
 - 对照 Agent2API WASM、native helper、scheduled task 和图片任务接口。
 - 确认视频任务缺少 Provider 级 API。
 
-### Phase 1 — 账号导入与 Runtime 宿主契约
-- 编译、测试并修复 `wasm/muse` 账号导入。
-- 先在 Agent2API 提交并评审第三方可授权的 Native Helper 宿主能力；在接口未合入前，不创建无法互通的原生 helper 空壳。
-- 宿主接口合入后，再实现固定的 Chromium 检测、启动、账号上下文隔离、代理、Cookie 注入/读取与失败关闭测试。
+### Phase 1 — 账号导入与 Runtime
+- `wasm/muse` 账号导入已有单元测试与 wasm32 编译通过记录。
+- 复用 Agent2API 已有 `native.helpers.v1`，原生 `muse-runtime` Helper 已接入发现/授权/调用。
+- 已实现 Chromium PATH 探测、受监督启动/停止；下一步实现 CDP 命令通道、隔离 BrowserContext、Cookie 与代理绑定。
+- 完成多账号隔离、代理失败关闭、取消和崩溃清理测试后，才启用真实 Muse Session 探测。
 
 ### Phase 2 — 最小文本聊天
 - 固定 Muse 网页操作协议和取消语义。
