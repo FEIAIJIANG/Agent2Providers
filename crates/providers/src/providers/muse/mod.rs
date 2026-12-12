@@ -6,7 +6,7 @@
 
 use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::{Provider, ProviderMeta, SendFuture};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 mod accounts;
 
