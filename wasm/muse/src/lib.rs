@@ -164,7 +164,15 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
     let chunk_size = media["chunk_bytes"].as_u64()
         .filter(|value| (1..=48 * 1024).contains(value))
         .ok_or_else(|| Error::http(502, "Muse 图片分块配置无效"))?;
-    let resource = sdk::images::Resource::create(mime)?;
+    let resource = match sdk::images::Resource::create(mime) {
+        Ok(resource) => resource,
+        Err(error) => {
+            let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                "account_key":account_key,"media_id":media_id
+            }));
+            return Err(error);
+        }
+    };
     let mut offset = 0_u64;
     while offset < total {
         let length = chunk_size.min(total - offset);
@@ -199,8 +207,11 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
         let next = offset.saturating_add(decoded.len() as u64);
         if decoded.is_empty()
             || decoded.len() as u64 > length
+            || chunk["media_id"].as_str() != Some(media_id)
+            || chunk["mime"].as_str() != Some(mime)
             || chunk["offset"].as_u64() != Some(offset)
             || chunk["next_offset"].as_u64() != Some(next)
+            || chunk["length"].as_u64() != Some(decoded.len() as u64)
             || chunk["total_size"].as_u64() != Some(total)
             || chunk["done"] != (next == total)
         {
