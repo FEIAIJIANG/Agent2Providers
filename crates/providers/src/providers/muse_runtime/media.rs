@@ -15,6 +15,7 @@ pub(super) struct UploadHandle {
     path: std::path::PathBuf,
     size: u64,
     offset: u64,
+    mime: String,
 }
 
 pub(super) async fn begin_upload(
@@ -59,7 +60,7 @@ pub(super) async fn begin_upload(
         return Err("无法创建参考素材临时文件".to_string());
     }
     context.uploads.insert(upload_id.to_string(), UploadHandle {
-        dir, path, size, offset: 0
+        dir, path, size, offset: 0, mime: mime.to_string()
     });
     Ok(json!({"upload_id":upload_id,"size":size,"chunk_bytes":MAX_CHUNK_BYTES}))
 }
@@ -102,18 +103,29 @@ pub(super) async fn attach_upload(
     account_key: &str,
     upload_id: &str,
 ) -> Result<Value, String> {
-    let (port, target_id, path, size, offset) = {
+    let (port, target_id, path, size, offset, mime) = {
         let mut slot = browser.lock().await;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
         let target = context.target_id.clone().ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
         let upload = context.uploads.get(upload_id).ok_or_else(|| "参考素材上传句柄不存在".to_string())?;
-        (runtime.port, target, upload.path.clone(), upload.size, upload.offset)
+        (runtime.port, target, upload.path.clone(), upload.size, upload.offset, upload.mime.clone())
     };
-    if offset != size {
+    if offset != size || std::fs::metadata(&path).map(|metadata| metadata.len()).ok() != Some(size) {
         return Err("参考素材尚未完整上传".to_string());
     }
+    let mut signature = [0_u8; 12];
+    let mut file = std::fs::File::open(&path).map_err(|_| "参考素材临时文件不可读".to_string())?;
+    use std::io::Read;
+    let read = file.read(&mut signature).map_err(|_| "参考素材签名读取失败".to_string())?;
+    let valid = match mime.as_str() {
+        "image/png" => read >= 8 && signature[..8] == [0x89,b'P',b'N',b'G',0x0d,0x0a,0x1a,0x0a],
+        "image/jpeg" => read >= 3 && signature[..3] == [0xff,0xd8,0xff],
+        "image/webp" => read >= 12 && &signature[..4] == b"RIFF" && &signature[8..12] == b"WEBP",
+        _ => false,
+    };
+    if !valid { return Err("参考素材文件签名与 MIME 不匹配".to_string()); }
     const COUNT: &str = r#"JSON.stringify((() => {
         const roots = (() => {
             const overlay = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
