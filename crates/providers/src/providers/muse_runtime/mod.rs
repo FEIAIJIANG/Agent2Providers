@@ -942,6 +942,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR]));
     }
 }
