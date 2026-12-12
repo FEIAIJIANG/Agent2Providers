@@ -237,6 +237,28 @@ mod tests {
         cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
             .await
             .expect("fake page should enable Runtime domain");
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = cdp_command_for_target(
+                port,
+                &target_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.readyState === 'complete' && !!document.querySelector('textarea')",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .expect("fake page readiness should be queryable");
+            if ready["result"]["value"] == true {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "fake Muse page should finish loading"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         let result = send(
             &browser,
