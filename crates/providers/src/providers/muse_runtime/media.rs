@@ -103,12 +103,12 @@ pub(super) async fn prepare_latest_image(
         if (!image) return JSON.stringify({{ok:false,reason:'image_not_found'}});
         const src = image.currentSrc || image.src || '';
         let safeSource = src.startsWith('blob:');
-        if (src.startsWith('https://')) {
-            try {
+        if (src.startsWith('https://')) {{
+            try {{
                 const host = new URL(src).hostname.toLowerCase();
                 safeSource = host === 'muse.ai' || host.endsWith('.muse.ai');
-            } catch (_) { safeSource = false; }
-        }
+            }} catch (_) {{ safeSource = false; }}
+        }}
         if (!safeSource)
             return JSON.stringify({{ok:false,reason:'unsupported_media_source'}});
         const response = await fetch(src);
