@@ -248,9 +248,36 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
     let chunk_size = media["chunk_bytes"].as_u64()
         .filter(|value| (1..=48 * 1024).contains(value))
         .ok_or_else(|| Error::http(502, "Muse 图片分块配置无效"))?;
+
+    // The host creates the durable task/resource identity and binds it to the
+    // active account. The browser helper never receives a host filesystem path.
+    let stored = match sdk::native_call("agent2api.media-assets.v1", "media.asset.begin", json!({
+        "kind":"image",
+        "mime":mime
+    })) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                "account_key":account_key,"media_id":media_id
+            }));
+            return Err(error);
+        }
+    };
+    let asset_id = stored["resource_id"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Error::http(502, "宿主未返回有效的持久化媒体 ID"))?
+        .to_string();
+    if stored["offset"].as_u64() != Some(0) || stored["mime"].as_str() != Some(mime) {
+        let _ = sdk::native_call("agent2api.media-assets.v1", "media.asset.delete", json!({"resource_id":asset_id}));
+        return Err(Error::http(502, "宿主持久化媒体资源初始化校验失败"));
+    }
+    let cleanup_asset = || {
+        let _ = sdk::native_call("agent2api.media-assets.v1", "media.asset.delete", json!({"resource_id":asset_id}));
+    };
     let resource = match sdk::images::Resource::create(mime) {
         Ok(resource) => resource,
         Err(error) => {
+            cleanup_asset();
             let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
                 "account_key":account_key,"media_id":media_id
             }));
@@ -269,6 +296,7 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
             Ok(value) => value,
             Err(error) => {
                 let _ = resource.remove();
+                cleanup_asset();
                 let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
                     "account_key":account_key,"media_id":media_id
                 }));
@@ -282,6 +310,7 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = resource.remove();
+                cleanup_asset();
                 let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
                     "account_key":account_key,"media_id":media_id
                 }));
@@ -300,6 +329,7 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
             || chunk["done"] != (next == total)
         {
             let _ = resource.remove();
+            cleanup_asset();
             let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
                 "account_key":account_key,"media_id":media_id
             }));
@@ -307,10 +337,35 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
         }
         if let Err(error) = resource.append(&decoded) {
             let _ = resource.remove();
+            cleanup_asset();
             let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
                 "account_key":account_key,"media_id":media_id
             }));
             return Err(error);
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&decoded);
+        let persisted = match sdk::native_call("agent2api.media-assets.v1", "media.asset.append", json!({
+            "resource_id":asset_id,
+            "offset":offset,
+            "data":encoded
+        })) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = resource.remove();
+                cleanup_asset();
+                let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                    "account_key":account_key,"media_id":media_id
+                }));
+                return Err(error);
+            }
+        };
+        if persisted["next_offset"].as_u64() != Some(next) {
+            let _ = resource.remove();
+            cleanup_asset();
+            let _ = sdk::native_call("muse.browser.v1", "media.clear", json!({
+                "account_key":account_key,"media_id":media_id
+            }));
+            return Err(Error::http(502, "宿主持久化媒体分块偏移不一致"));
         }
         offset = next;
     }
@@ -318,13 +373,37 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
         "account_key":account_key,"media_id":media_id
     })) {
         let _ = resource.remove();
+        cleanup_asset();
         return Err(error);
     }
     if let Err(error) = resource.seal() {
         let _ = resource.remove();
+        cleanup_asset();
         return Err(error);
     }
-    Ok(json!({"resource":resource.id}))
+    let sealed = match sdk::native_call("agent2api.media-assets.v1", "media.asset.seal", json!({
+        "resource_id":asset_id
+    })) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = resource.remove();
+            cleanup_asset();
+            return Err(error);
+        }
+    };
+    if sealed["resource_id"].as_str() != Some(asset_id.as_str())
+        || sealed["state"].as_str() != Some("sealed")
+        || sealed["byte_length"].as_u64() != Some(total)
+    {
+        let _ = resource.remove();
+        cleanup_asset();
+        return Err(Error::http(502, "宿主持久化媒体封存结果校验失败"));
+    }
+    Ok(json!({
+        "resource":resource.id,
+        "asset_id":asset_id,
+        "sha256":sealed["sha256"]
+    }))
 }
 
 fn upload_reference_images(account_key: &str, references: &[Value]) -> Result<()> {
