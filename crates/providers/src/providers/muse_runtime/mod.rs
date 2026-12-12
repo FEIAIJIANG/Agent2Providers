@@ -25,6 +25,7 @@ const OP_CONTEXT_ENSURE: &str = "context.ensure";
 const OP_CONTEXT_DISPOSE: &str = "context.dispose";
 const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
 const OP_SESSION_VERIFY: &str = "session.verify";
+const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -410,6 +411,47 @@ async fn set_context_cookies(
     Ok(json!({ "applied": true, "cookieCount": count }))
 }
 
+async fn get_context_cookies(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
+    let context_id = runtime.contexts.get(account_key)
+        .ok_or_else(|| "请先创建账号 BrowserContext".to_string())?.id.clone();
+    let result = cdp_command(runtime.port, "Storage.getCookies", json!({
+        "browserContextId": context_id
+    })).await?;
+    let items = result["cookies"].as_array()
+        .ok_or_else(|| "Chromium Cookie 响应格式无效".to_string())?;
+    if items.len() > 128 { return Err("Muse Cookie 数量超出允许范围".to_string()); }
+    let mut cookies = serde_json::Map::new();
+    let mut expires = serde_json::Map::new();
+    for item in items {
+        let domain = item["domain"].as_str().unwrap_or("");
+        if domain != ".muse.ai" && domain != "muse.ai" { continue; }
+        let name = item["name"].as_str().unwrap_or("");
+        let value = item["value"].as_str().unwrap_or("");
+        if name.is_empty() || name.len() > 256 || value.len() > 16 * 1024
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            || value.bytes().any(|b| b.is_ascii_control() || b == b';') {
+            return Err("Muse 返回的 Cookie 不符合安全限制".to_string());
+        }
+        cookies.insert(name.to_string(), json!(value));
+        if let Some(expiry) = item["expires"].as_f64().filter(|value| value.is_finite() && *value > 0.0) {
+            let expiry = expiry.floor();
+            if expiry > i64::MAX as f64 { return Err("Muse Cookie 过期时间无效".to_string()); }
+            expires.insert(name.to_string(), json!(expiry as i64));
+        }
+    }
+    if !cookies.contains_key("hatch_sess") {
+        return Err("Muse 会话未返回必需的 hatch_sess Cookie".to_string());
+    }
+    Ok(json!({ "cookies": cookies, "expires": expires }))
+}
+
 async fn verify_session(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
@@ -525,7 +567,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES],
         })]
     }
 
@@ -581,6 +623,13 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     verify_session(&self.browser, key).await
+                }
+                OP_CONTEXT_GET_COOKIES => {
+                    let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
+                    if fields.len() != 1 { return Err("Cookie 读取只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    get_context_cookies(&self.browser, key).await
                 }
                 OP_CONTEXT_SET_COOKIES => {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
