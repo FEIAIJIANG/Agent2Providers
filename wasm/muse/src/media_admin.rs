@@ -88,6 +88,49 @@ pub fn list() -> Result<Value> {
     }))
 }
 
+/// Delete persistent media bytes for the active account and prune only the
+/// corresponding history entries. The host bounds each call to 1,000 assets.
+pub fn clear_assets() -> Result<Value> {
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    if record["provider"].as_str() != Some("muse") {
+        return Err(Error::http(409, "当前账号不是 Muse 账号"));
+    }
+    let result = sdk::native_call(
+        "agent2api.media-assets.v1",
+        "media.asset.clear_all",
+        json!({}),
+    )?;
+    let deleted_ids: std::collections::HashSet<String> = result["deleted_ids"].as_array()
+        .into_iter().flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let before = record["secret"].clone();
+    let mut next = before.clone();
+    let history = before[HISTORY_FIELD].as_array().cloned().unwrap_or_default();
+    let kept = history.iter().filter(|entry| {
+        entry["asset_id"].as_str().is_none_or(|id| !deleted_ids.contains(id))
+    }).cloned().collect::<Vec<_>>();
+    let history_entries_removed = history.len().saturating_sub(kept.len());
+    if history_entries_removed > 0 {
+        next[HISTORY_FIELD] = json!(kept);
+        let saved = sdk::host("account.update", json!({
+            "expect":before,
+            "secret":next.clone(),
+            "public":super::account::view(&next)
+        }))?;
+        if saved["updated"] != true {
+            return Err(Error::http(409, "媒体文件已删除，但 Muse 历史索引发生并发变化；请重新检查历史"));
+        }
+    }
+    Ok(json!({
+        "deleted":result["deleted"],
+        "truncated":result["truncated"],
+        "history_entries_removed":history_entries_removed
+    }))
+}
+
 /// Clear only the activity index. It does not delete host API response resources.
 pub fn clear() -> Result<Value> {
     let _lock = sdk::AccountLock::acquire()?;
