@@ -219,7 +219,7 @@ async fn ensure_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     if runtime.contexts.contains_key(account_key) { return Ok(json!({"ready":true,"reused":true})); }
-    let result = cdp_command(runtime.port, "Target.createBrowserContext", json!({"disposeOnDetach":true})).await?;
+    let result = cdp_command(runtime.port, "Target.createBrowserContext", json!({"disposeOnDetach":false})).await?;
     let id = result["browserContextId"].as_str()
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
     runtime.contexts.insert(account_key.to_string(), id);
@@ -333,6 +333,15 @@ mod tests {
         assert!(missing.is_none());
 
         std::fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn account_keys_are_bounded_and_unambiguous() {
+        assert!(valid_account_key("account_123-A"));
+        assert!(!valid_account_key(""));
+        assert!(!valid_account_key("../other-account"));
+        assert!(!valid_account_key("account key"));
+        assert!(!valid_account_key(&"a".repeat(129)));
     }
 
     #[test]
