@@ -403,7 +403,7 @@ mod tests {
     fn cookie_injection_requires_hatch_session_and_rejects_controls() {
         let missing = validate_cookie_map(&json!({"theme":"dark"}));
         assert!(missing.is_err());
-        let invalid = validate_cookie_map(&json!({"hatch_sess":"session\\nforged"}));
+        let invalid = validate_cookie_map(&json!({"hatch_sess":"session\nforged"}));
         assert!(invalid.is_err());
         let valid = validate_cookie_map(&json!({"hatch_sess":"secret-value","theme":"dark"}));
         assert!(valid.is_ok());
