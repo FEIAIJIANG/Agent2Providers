@@ -166,6 +166,87 @@ pub async fn send(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn real_chromium_submits_prompt_and_reads_new_assistant_reply() {
+        use super::super::{
+            cdp_command, ensure_context, find_chromium, start_browser, stop_browser,
+        };
+
+        if find_chromium().is_none() {
+            assert!(
+                std::env::var_os("MUSE_REQUIRE_CHROMIUM_TEST").is_none(),
+                "CI requested a real Chromium chat test but no supported browser was found"
+            );
+            return;
+        }
+
+        let browser = Mutex::new(None);
+        start_browser(&browser)
+            .await
+            .expect("real Chromium should start for chat test");
+        ensure_context(&browser, "chat-test", Some("direct://".to_string()))
+            .await
+            .expect("isolated chat BrowserContext should be created");
+        let (port, context_id) = {
+            let slot = browser.lock().await;
+            let runtime = slot.as_ref().expect("Chromium runtime");
+            (
+                runtime.port,
+                runtime.contexts["chat-test"].id.clone(),
+            )
+        };
+        let html = r#"<textarea></textarea>
+            <button aria-label="Send">Send</button>
+            <script>
+            document.querySelector('button').addEventListener('click', () => {
+                const prompt = document.querySelector('textarea').value;
+                setTimeout(() => {
+                    const bubble = document.createElement('div');
+                    bubble.className = 'hatch-agent-bubble-bg';
+                    bubble.innerText = 'Echo: ' + prompt;
+                    document.body.appendChild(bubble);
+                }, 350);
+            });
+            </script>"#;
+        let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
+        let target = cdp_command(
+            port,
+            "Target.createTarget",
+            json!({
+                "url": format!("data:text/html;charset=utf-8,{encoded}"),
+                "browserContextId": context_id
+            }),
+        )
+        .await
+        .expect("fake Muse page should be created");
+        let target_id = target["targetId"]
+            .as_str()
+            .expect("page target id")
+            .to_string();
+        {
+            let mut slot = browser.lock().await;
+            let runtime = slot.as_mut().expect("Chromium runtime");
+            runtime.contexts.get_mut("chat-test").expect("chat context").target_id =
+                Some(target_id.clone());
+        }
+        cdp_command_for_target(port, &target_id, "Page.enable", json!({}))
+            .await
+            .expect("fake page should enable Page domain");
+        cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
+            .await
+            .expect("fake page should enable Runtime domain");
+
+        let result = send(
+            &browser,
+            "chat-test",
+            "hello \"muse\"",
+        )
+        .await
+        .expect("chat helper should submit and read the new reply");
+        assert_eq!(result["text"], "Echo: hello \"muse\"");
+        let _ = stop_browser(&browser).await;
+    }
+
     #[test]
     fn prompt_is_encoded_as_a_javascript_string_not_executable_code() {
         let prompt = r#"hello"; alert(document.cookie); //"#;
