@@ -314,3 +314,20 @@ pub fn run_worker() -> Result<Value> {
     }
     Ok(json!({"processed":processed,"failed":failed,"checked":items.len()}))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_supported_video_requests_and_bounds() {
+        assert!(validate_request("cinematic city at dusk", 8, "16:9").is_ok());
+        assert!(validate_request("portrait clip", 12, "9:16").is_ok());
+        assert!(validate_request("", 8, "16:9").is_err());
+        assert!(validate_request("clip", 0, "16:9").is_err());
+        assert!(validate_request("clip", 61, "16:9").is_err());
+        assert!(validate_request("clip", 8, "2:1").is_err());
+        assert!(validate_request(&"x".repeat(32 * 1024), 8, "16:9").is_err());
+    }
+}
