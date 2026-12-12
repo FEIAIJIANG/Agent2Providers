@@ -1,0 +1,8 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [],
+  "origins": [],
+  "memory_mib": 64,
+  "concurrency": 1
+}
