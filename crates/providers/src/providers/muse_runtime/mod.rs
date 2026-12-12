@@ -449,11 +449,23 @@ async fn verify_session(
     })()"#;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        let evaluated = match cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
             "expression": INSPECT,
             "returnByValue": true,
             "awaitPromise": true
-        })).await?;
+        })).await {
+            Ok(value) => value,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            Err(_) => return Ok(json!({
+                "status":"indeterminate",
+                "authenticated":false,
+                "pageReady":false,
+                "connecting":false
+            })),
+        };
         let raw = evaluated["result"]["result"]["value"].as_str().unwrap_or("{}");
         let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         if state["ready"].as_bool() == Some(true) {
