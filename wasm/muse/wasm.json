@@ -4,7 +4,8 @@
   "requires": [
     "native.helpers.v1",
     "images.v1",
-    "resources.v1"
+    "resources.v1",
+    "tasks.v1"
   ],
   "origins": [],
   "memory_mib": 64,
