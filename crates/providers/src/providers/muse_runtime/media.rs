@@ -695,6 +695,16 @@ mod tests {
             .await.expect("page domain should enable");
         cdp_command_for_target(port, &target_id, "Runtime.enable", json!({}))
             .await.expect("runtime domain should enable");
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+                "expression":"document.readyState === 'complete' && !!document.querySelector('textarea') && !!document.querySelector('input[type=file]')",
+                "returnByValue":true
+            })).await.expect("fake composer readiness should be queryable");
+            if ready["result"]["value"] == true { break; }
+            assert!(tokio::time::Instant::now() < ready_deadline, "fake Muse composer should load");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         use base64::Engine as _;
         let reference = base64::engine::general_purpose::STANDARD
