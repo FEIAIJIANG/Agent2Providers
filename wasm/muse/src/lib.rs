@@ -551,6 +551,7 @@ fn generate_image_prompt(prompt: &str, references: &[Value]) -> Result<Value> {
         if references.is_empty() { "generation" } else { "editing" },
         generated["mime"].as_str().unwrap_or(""),
         generated["size"].as_u64().unwrap_or(0),
+        image["asset_id"].as_str().unwrap_or(""),
     );
     Ok(sdk::images::response(vec![image], json!({})))
 }
