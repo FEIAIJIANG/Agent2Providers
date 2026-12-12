@@ -30,6 +30,7 @@ const OP_CONTEXT_SET_COOKIES: &str = "context.set_cookies";
 const OP_SESSION_VERIFY: &str = "session.verify";
 const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
 const OP_CHAT_SEND: &str = "chat.send";
+const OP_MEDIA_GENERATE_IMAGE: &str = "media.generate_image";
 const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
 const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
 const OP_MEDIA_CLEAR: &str = "media.clear";
@@ -575,7 +576,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR],
+            "operations": [OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR],
         })]
     }
 
@@ -624,6 +625,15 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
+                }
+                OP_MEDIA_GENERATE_IMAGE => {
+                    let fields = payload.as_object().ok_or_else(|| "图片生成参数无效".to_string())?;
+                    if fields.len() != 2 { return Err("图片生成只接受宿主账号绑定和提示词".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let prompt = fields.get("prompt").and_then(Value::as_str)
+                        .ok_or_else(|| "图片提示词必须是文本".to_string())?;
+                    media::generate_image(&self.browser, key, prompt).await
                 }
                 OP_MEDIA_PREPARE_IMAGE => {
                     let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
@@ -942,6 +952,6 @@ mod tests {
         let helpers = MuseRuntimeProvider::default().native_helpers();
         assert_eq!(helpers.len(), 1);
         assert_eq!(helpers[0]["id"], HELPER_ID);
-        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR]));
+        assert_eq!(helpers[0]["operations"], json!([OP_RUNTIME_CHECK, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR]));
     }
 }
