@@ -29,7 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test Muse native helper
+      - name: Install Chrome for real CDP isolation test
+        uses: browser-actions/setup-chrome@v1
+      - name: Test Muse native helper and real Chromium isolation
+        env:
+          MUSE_REQUIRE_CHROMIUM_TEST: "1"
         run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
       - name: Check full provider package
         run: cargo check -p agent2api-providers
