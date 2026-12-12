@@ -47,7 +47,14 @@ pub(super) async fn prepare_latest_image(
         const image = images[images.length - 1] || fallback[fallback.length - 1];
         if (!image) return JSON.stringify({{ok:false,reason:'image_not_found'}});
         const src = image.currentSrc || image.src || '';
-        if (!(src.startsWith('blob:') || src.startsWith('https://')))
+        let safeSource = src.startsWith('blob:');
+        if (src.startsWith('https://')) {
+            try {
+                const host = new URL(src).hostname.toLowerCase();
+                safeSource = host === 'muse.ai' || host.endsWith('.muse.ai');
+            } catch (_) { safeSource = false; }
+        }
+        if (!safeSource)
             return JSON.stringify({{ok:false,reason:'unsupported_media_source'}});
         const response = await fetch(src);
         if (!response.ok) return JSON.stringify({{ok:false,reason:'media_fetch_failed'}});
@@ -195,9 +202,12 @@ pub(super) async fn clear(
         delete window.__agent2apiMuseMedia;
         return true;
     }})()"#, serde_json::to_string(media_id).map_err(|_| "媒体句柄无效".to_string())?);
-    let _ = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+    let cleared = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
         "expression":expression,"returnByValue":true
-    })).await;
+    })).await?;
+    if cleared["result"]["value"] != true {
+        return Err("浏览器中的图片资源未能释放".to_string());
+    }
     tokio::time::sleep(Duration::from_millis(1)).await;
     Ok(json!({"cleared":true}))
 }
