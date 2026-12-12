@@ -863,13 +863,24 @@ mod tests {
         document.querySelector('[aria-label="Send"]').addEventListener('click', () => {
             const bubble = document.createElement('div');
             bubble.className = 'hatch-agent-bubble-bg';
-            bubble.innerText = 'Image generated';
             const attachment = document.createElement('div');
-            attachment.setAttribute('data-testid','hatch-chat-attachment-presentation-image');
-            const image = document.createElement('img');
-            const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
-            image.src = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
-            attachment.appendChild(image);
+            attachment.setAttribute('data-testid','hatch-chat-attachment-presentation-media');
+            if (document.querySelector('textarea').value.includes('Generate a video clip')) {
+                bubble.innerText = 'Video generated';
+                const video = document.createElement('video');
+                const bytes = Uint8Array.from([0,0,0,24,102,116,121,112,105,115,111,109,0,0,2,0]);
+                video.src = URL.createObjectURL(new Blob([bytes], {type:'video/mp4'}));
+                Object.defineProperty(video, 'readyState', {get:() => 4});
+                Object.defineProperty(video, 'videoWidth', {get:() => 1280});
+                Object.defineProperty(video, 'videoHeight', {get:() => 720});
+                attachment.appendChild(video);
+            } else {
+                bubble.innerText = 'Image generated';
+                const image = document.createElement('img');
+                const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+                image.src = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+                attachment.appendChild(image);
+            }
             bubble.appendChild(attachment);
             document.body.appendChild(bubble);
         });
@@ -942,6 +953,18 @@ mod tests {
         assert!(read_chunk(&browser, "media-test", "other-account-handle", 0, 32).await.is_err());
         assert!(read_chunk(&browser, "media-test", media_id, prepared["size"].as_u64().unwrap_or(1), 32).await.is_err());
         clear(&browser, "media-test", media_id).await.expect("media handle should clear");
+
+        let video = generate_video(&browser, "media-test", "a slow ocean wave", 6, "16:9").await
+            .expect("video generation should wait for a new assistant video attachment");
+        let video_id = video["media_id"].as_str().expect("video media id");
+        assert_eq!(video["mime"], "video/mp4");
+        assert_eq!(video["size"], 16);
+        let video_chunk = read_chunk(&browser, "media-test", video_id, 0, MAX_CHUNK_BYTES).await
+            .expect("video chunks should be readable");
+        assert_eq!(video_chunk["mime"], "video/mp4");
+        assert_eq!(video_chunk["done"], true);
+        assert_eq!(video_chunk["length"], 16);
+        clear(&browser, "media-test", video_id).await.expect("video handle should clear");
         let _ = stop_browser(&browser).await;
     }
 
