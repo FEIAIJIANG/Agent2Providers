@@ -1,0 +1,35 @@
+name: Muse native runtime helper check
+
+on:
+  push:
+    branches: [feat/muse-native-provider]
+    paths:
+      - "crates/providers/**"
+      - "crates/provider-sdk/**"
+      - "crates/provider-protocol/**"
+      - "pack.json"
+      - "wasm/muse/**"
+      - ".github/workflows/muse-runtime-check.yml"
+  pull_request:
+    paths:
+      - "crates/providers/**"
+      - "crates/provider-sdk/**"
+      - "crates/provider-protocol/**"
+      - "pack.json"
+      - "wasm/muse/**"
+      - ".github/workflows/muse-runtime-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Muse native helper
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
+      - name: Check full provider package
+        run: cargo check -p agent2api-providers
