@@ -1,7 +1,7 @@
 //! Muse2API WASM provider bootstrap.
 //!
-//! Account import, explicit session refresh, and a browser-backed text conversation adapter are implemented.
-//! Chat capability stays disabled pending CI and live Muse account acceptance; images and videos remain disabled.
+//! Account import, explicit session refresh, and a browser-backed image generation path are implemented.
+//! Images use host-managed resource handles; real Muse account acceptance is still pending. Chat and video remain disabled.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -430,6 +430,16 @@ mod tests {
         assert_eq!(meta["capabilities"]["refresh_uses_account"], true);
         assert_eq!(meta["capabilities"]["chat"], false);
         assert_eq!(meta["capabilities"]["stateful"], false);
+    }
+
+    #[test]
+    fn image_generation_is_advertised_but_editing_and_chat_remain_disabled() {
+        let meta = metadata();
+        let image_caps = handle("images.capabilities", Value::Null).expect("image capability response");
+        assert_eq!(image_caps["generation"], true);
+        assert_eq!(image_caps["editing"], false);
+        assert_eq!(meta["default_models"][0]["kind"], "image");
+        assert_eq!(meta["capabilities"]["chat"], false);
     }
 
     #[test]
