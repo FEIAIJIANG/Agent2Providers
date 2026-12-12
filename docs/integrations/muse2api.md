@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按宿主账号创建/复用/销毁 BrowserContext，以及受限的 `context.set_cookies`：Cookie 按 `.muse.ai` 域作用域注入，导入的 `cookies_exp` 会保留，过期的 `hatch_sess` 会被拒绝。新增真实 Chrome CI：成功启动系统 Chrome，创建两个 BrowserContext，分别注入不同 `hatch_sess`，再通过 CDP 读取并验证 Cookie jar 不串号；真实 Chrome 双账号 Cookie 隔离、单账号 Cookie 刷新清理、目标页面 CDP 命令和代理路由测试，以及完整原生 Provider 包编译均通过（run 48935690632）。Agent2API 宿主账号绑定代码和 helper 的 `host_account_id` 契约已提交到两个集成分支。已新增受限 `session.verify` 操作：在宿主绑定的账号 BrowserContext 中打开固定的 `https://muse.ai/thread/new`，通过页面初始化状态、聊天输入框和登录提示返回 authenticated / logged_out / indeterminate；该操作不回传 Cookie 或页面正文。真实 Muse 账号登录仍未在 CI 中验收，当前仅能通过真实 Chromium 验证页面级 CDP 命令通道。聊天、图片和视频仍未完成；Agent2API 宿主账号绑定定向测试和 Ubuntu/Windows/macOS 服务端测试均通过（run 48935054854、48935054843）；登录检测代码、WASM 编译、真实 Chrome/CDP 与完整原生 Provider 编译均已通过（run 48935690601、48935690632）。新增真实 Chrome 按 BrowserContext 代理路由测试和完整 Provider 编译均通过（run 48932949210）。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按宿主账号创建/复用/销毁 BrowserContext，以及受限的 `context.set_cookies`：Cookie 按 `.muse.ai` 域作用域注入，导入的 `cookies_exp` 会保留，过期的 `hatch_sess` 会被拒绝。新增真实 Chrome CI：成功启动系统 Chrome，创建两个 BrowserContext，分别注入不同 `hatch_sess`，再通过 CDP 读取并验证 Cookie jar 不串号；真实 Chrome 双账号 Cookie 隔离、单账号 Cookie 刷新清理、目标页面 CDP 命令和代理路由测试，以及完整原生 Provider 包编译均通过（run 48935690632）。Agent2API 宿主账号绑定代码和 helper 的 `host_account_id` 契约已提交到两个集成分支。已新增受限 `session.verify` 操作：在宿主绑定的账号 BrowserContext 中打开固定的 `https://muse.ai/thread/new`，通过页面初始化状态、聊天输入框和登录提示返回 authenticated / logged_out / indeterminate；该操作不回传 Cookie 或页面正文。新增 `session.refresh` 管理动作：在账号锁内读取当前 secret、注入 Cookie、验证 Muse 登录态、从同一 BrowserContext 读取可能轮换的 Cookie，并用 `account.update` 的 `expect`/`secret`/`public` 执行 CAS 写回；登录失效、状态不确定或 CAS 冲突均不覆盖旧 Cookie。真实 Muse 账号登录仍未在 CI 中验收。聊天、图片和视频仍未完成；Agent2API 宿主账号绑定定向测试和 Ubuntu/Windows/macOS 服务端测试均通过（run 48935054854、48935054843）；登录检测代码、WASM 编译、真实 Chrome/CDP 与完整原生 Provider 编译均已通过（run 48935690601、48935690632）。新增真实 Chrome 按 BrowserContext 代理路由测试和完整 Provider 编译均通过（run 48932949210）。
 
 工作分支：`feat/muse-native-provider`
 
@@ -71,7 +71,7 @@ Muse2API 是网页自动化服务，而非普通 HTTP 反代：
 
 **当前真正的缺口：**
 - 宿主账号绑定已落地并通过 Agent2API 定向测试：helper bridge 会覆盖并注入宿主本次调用实际选中的账号 ID，`context.ensure` 还会注入宿主选定的代理出口；Muse helper 不接受 WASM 自报的账号 ID。
-- Cookie 仍由 Muse WASM 从当前账号 secret 中取出并传给受限 helper；会话验证已实现固定页面检测，但真实 Muse 登录状态尚未通过有效账号验收。
+- Cookie 由 Muse WASM 从当前账号 secret 中取出并传给受限 helper；已实现账号锁保护的 Cookie 轮换检测与 CAS 写回代码，需等待最新 CI 和真实 Muse 账号验收。
 - helper 必须自己实现 Chromium 发现/启动、BrowserContext 生命周期、CDP 会话和资源清理。
 - 大媒体需要宿主资源句柄/分块读取，不能塞进 256 KiB JSON。
 - 视频需要 Provider 级持久化异步任务契约；现有周期任务和 MonkeyCode managed task 不能替代。
