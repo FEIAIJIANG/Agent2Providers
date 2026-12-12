@@ -193,7 +193,7 @@ pub fn registry() -> Vec<BoxProvider> {
     list.push(Box::new(quwork::QuWorkProvider));
 
     #[cfg(feature = "muse-runtime")]
-    list.push(Box::new(muse_runtime::MuseRuntimeProvider));
+    list.push(Box::new(muse_runtime::MuseRuntimeProvider::default()));
 
     list
 }
