@@ -46,7 +46,10 @@ pub fn record(prompt: &str, operation: &str, mime: &str, size: u64) -> bool {
         return false;
     }
     let before = record["secret"].clone();
-    let mut history = before[HISTORY_FIELD].as_array().cloned().unwrap_or_default();
+    let mut history: Vec<Value> = before[HISTORY_FIELD].as_array()
+        .map(|items| items.iter().rev().take(MAX_HISTORY).cloned().collect())
+        .unwrap_or_default();
+    history.reverse();
     append_record(&mut history, sdk::now(), prompt, operation, mime, size);
     let mut next = before.clone();
     next[HISTORY_FIELD] = json!(history);
@@ -64,8 +67,9 @@ pub fn list() -> Result<Value> {
     if record["provider"].as_str() != Some("muse") {
         return Err(Error::http(409, "当前账号不是 Muse 账号"));
     }
-    let mut entries = record["secret"][HISTORY_FIELD].as_array().cloned().unwrap_or_default();
-    entries.reverse();
+    let mut entries: Vec<Value> = record["secret"][HISTORY_FIELD].as_array()
+        .map(|items| items.iter().rev().take(MAX_HISTORY).cloned().collect())
+        .unwrap_or_default();
     Ok(json!({"count":entries.len(),"limit":MAX_HISTORY,"items":entries}))
 }
 
