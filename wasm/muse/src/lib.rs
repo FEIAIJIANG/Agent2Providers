@@ -61,13 +61,20 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 Some("runtime.check") => "runtime.check",
                 Some("browser.start") => "browser.start",
                 Some("browser.stop") => "browser.stop",
+                Some("context.ensure") => "context.ensure",
+                Some("context.dispose") => "context.dispose",
                 _ => return Err(Error::unsupported()),
             };
-            if params["payload"].is_null() || params["payload"] == json!({}) {
-                sdk::native_call("muse.browser.v1", operation, json!({}))
+            let payload = if operation == "context.ensure" || operation == "context.dispose" {
+                let key = params["payload"]["account_key"].as_str()
+                    .ok_or_else(|| Error::new("缺少账号标识参数"))?;
+                json!({"account_key":key})
+            } else if params["payload"].is_null() || params["payload"] == json!({}) {
+                json!({})
             } else {
-                Err(Error::new("该 Muse Runtime 操作不接受参数"))
-            }
+                return Err(Error::new("该 Muse Runtime 操作不接受参数"));
+            };
+            sdk::native_call("muse.browser.v1", operation, payload)
         },
         "images.capabilities" => Ok(json!({
             "generation": false,
