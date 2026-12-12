@@ -37,10 +37,11 @@ jobs:
           echo "uid=$(id -u)"
           command -v google-chrome || command -v chromium || command -v chromium-browser
           (google-chrome --version || chromium --version || chromium-browser --version)
-          command -v chrome || true
-          (chrome --version || true)
+          browser="$(command -v chrome || command -v google-chrome || command -v chromium)"
+          echo "selected-smoke-browser=$browser"
+          "$browser" --version
           profile="$(mktemp -d)"
-          chrome --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+          "$browser" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
             --disable-background-networking --disable-extensions --disable-sync --disable-component-update \
             --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
             "--user-data-dir=$profile" about:blank >"$profile/chrome.log" 2>&1 &
