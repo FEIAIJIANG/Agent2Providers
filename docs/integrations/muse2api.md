@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按 account_key 创建/复用/销毁 BrowserContext，并新增受限的 `context.set_cookies`：仅向该账号上下文设置 muse.ai 的 Cookie，要求 `hatch_sess`，且响应只返回数量、不回显 Cookie。WASM 已暴露对应管理动作。最新 CI 正在验证这些改动；此前 Chromium 生命周期和 WASM capability 检查已有通过记录。真实浏览器端到端验证、代理隔离、页面操作、聊天、图片和视频仍未完成。宿主账号绑定改动已分别提交到 Agent2API 与 Agent2Providers 集成分支，待宿主 CI/集成验收。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交。Phase 1 原生 `muse-runtime` Helper 已实现本机 CDP WebSocket 命令通道、按宿主账号创建/复用/销毁 BrowserContext，以及受限的 `context.set_cookies`。新增真实 Chrome CI：成功启动系统 Chrome，创建两个 BrowserContext，分别注入不同 `hatch_sess`，再通过 CDP 读取并验证 Cookie jar 不串号；完整原生 Provider 包编译也通过（run 48932328074）。Agent2API 宿主账号绑定代码和 helper 的 `host_account_id` 契约已提交到两个集成分支。真实 Muse 登录、代理隔离、页面操作、聊天、图片和视频仍未完成；宿主代码仍待宿主 CI/集成验收。
 
 工作分支：`feat/muse-native-provider`
 
@@ -136,8 +136,8 @@ Runtime 必须做到：
 | 多账号与标签、启停、删除 | Agent2API 通用账号 UI | 可复用，待端到端验证 |
 | Helper 发现 / 授权调用 / Chromium PATH 探测 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928508699） |
 | Chromium 受监督启动 / 停止 | 原生 `muse.browser.v1` helper | 已通过 CI（run 48928806039） |
-| 每账号 BrowserContext | 原生 `muse.browser.v1` helper | 已实现宿主账号绑定代码；跨仓 CI 与真实浏览器隔离验收待完成 |
-| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 已实现代码；宿主账号 ID 由宿主注入，端到端待验收 |
+| 每账号 BrowserContext + Cookie jar | 原生 `muse.browser.v1` helper | 真实 Chrome 双账号隔离测试通过（run 48932328074）；宿主账号绑定代码已提交，宿主 CI 待验收 |
+| 每账号 Cookie 注入 | `context.set_cookies` + `Storage.setCookies` | 真实 Chrome 中已验证不同 BrowserContext 的 Cookie jar 隔离；Muse 登录态尚未验证 |
 | 每账号 HTTP / SOCKS5 代理 | helper 从宿主账号记录取代理；失败关闭 | 待实现 |
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
@@ -158,7 +158,7 @@ Runtime 必须做到：
 - `wasm/muse` 账号导入已有单元测试与 wasm32 编译通过记录。
 - 复用 Agent2API 已有 `native.helpers.v1`，原生 `muse-runtime` Helper 已接入发现/授权/调用。
 - 已实现 Chromium PATH 探测、受监督启动/停止、loopback CDP 命令通道、BrowserContext 生命周期和受限 Cookie 注入；下一步把 account_key 绑定到宿主账号记录，接入每账号代理与 fail-closed 路由，并用真实 Chromium 验证上下文和 Cookie 不串号。
-- 宿主侧账号绑定已提交；完成宿主 CI、真实 Chromium 双账号上下文隔离测试、代理失败关闭、取消和崩溃清理测试后，才启用真实 Muse Session 探测。
+- 真实 Chrome 双账号 BrowserContext/Cookie jar 隔离测试已通过；宿主账号绑定仍待 Agent2API host CI/集成验收。代理失败关闭、进程树清理和崩溃恢复仍待验证，完成后才启用真实 Muse Session 探测。
 
 ### Phase 2 — 最小文本聊天
 - 固定 Muse 网页操作协议和取消语义。
