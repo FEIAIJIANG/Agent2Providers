@@ -56,12 +56,18 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "provider.info" => Ok(metadata()),
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
-        "admin.action" => match params["action"].as_str() {
-            Some("runtime.check") if params["payload"].is_null() || params["payload"] == json!({}) => {
-                sdk::native_call("muse.browser.v1", "runtime.check", json!({}))
+        "admin.action" => {
+            let operation = match params["action"].as_str() {
+                Some("runtime.check") => "runtime.check",
+                Some("browser.start") => "browser.start",
+                Some("browser.stop") => "browser.stop",
+                _ => return Err(Error::unsupported()),
+            };
+            if params["payload"].is_null() || params["payload"] == json!({}) {
+                sdk::native_call("muse.browser.v1", operation, json!({}))
+            } else {
+                Err(Error::new("该 Muse Runtime 操作不接受参数"))
             }
-            Some("runtime.check") => Err(Error::new("runtime.check 不接受参数")),
-            _ => Err(Error::unsupported()),
         },
         "images.capabilities" => Ok(json!({
             "generation": false,
