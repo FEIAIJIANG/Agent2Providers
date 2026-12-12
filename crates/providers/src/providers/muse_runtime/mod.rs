@@ -26,11 +26,22 @@ fn executable_names() -> &'static [&'static str] {
     }
 }
 
+fn is_executable_file(path: &PathBuf) -> bool {
+    if !path.is_file() { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0);
+    }
+    #[cfg(not(unix))]
+    { true }
+}
+
 fn find_executable_in(paths: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for directory in paths {
         for name in names {
             let candidate = directory.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -108,6 +119,13 @@ mod tests {
         std::fs::create_dir_all(&root).expect("test directory should be created");
         let binary = root.join("chromium");
         std::fs::write(&binary, b"test").expect("test executable marker should be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&binary).expect("test file metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&binary, permissions).expect("test file should be executable");
+        }
 
         let found = find_executable_in(&[root.clone()], &["chromium"]);
         assert_eq!(found.as_deref(), Some(Path::new(&binary)));
