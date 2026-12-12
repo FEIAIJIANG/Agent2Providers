@@ -115,7 +115,7 @@ pub(super) async fn prepare_latest_image(
         if (!response.ok) return JSON.stringify({{ok:false,reason:'media_fetch_failed'}});
         const blob = await response.blob();
         const mime = (blob.type || image.getAttribute('type') || '').toLowerCase().split(';')[0];
-        if (!['image/png','image/jpeg','image/webp','image/avif'].includes(mime))
+        if (!['image/png','image/jpeg','image/webp'].includes(mime))
             return JSON.stringify({{ok:false,reason:'unsupported_media_type'}});
         if (!blob.size || blob.size > {})
             return JSON.stringify({{ok:false,reason:'media_size_limit'}});
