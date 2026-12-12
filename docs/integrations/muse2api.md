@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成。Phase 1 已实现 WASM Cookie 导入、Native Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/清理/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回流程。WASM 单元测试与 wasm32 编译通过（run 48937167189）；Native helper 的真实 Chrome/CDP、Cookie 读取和完整 Provider 编译通过（run 48937163190）；Agent2API Cookie 读取账号绑定定向测试通过（run 48936667387）。Agent2API Ubuntu/Windows 服务端测试已通过，macOS 仍在运行（run 48936667391）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频仍未完成。
+状态：Phase 0 源码盘点已完成。Phase 1 已实现 WASM Cookie 导入、Native Chromium Runtime、宿主账号绑定、按账号 BrowserContext/代理隔离、Cookie 注入/清理/读取、固定 Muse 页面会话检测，以及账号锁保护的 `session.refresh` CAS 写回流程。Muse Provider 现已声明显式账号刷新能力（`refresh=true`），并接入 `token.refresh`；未知 Cookie 过期时间不触发后台猜测式刷新。WASM 单元测试与 wasm32 编译通过（run 48937167189）；Native helper 的真实 Chrome/CDP、Cookie 读取和完整 Provider 编译通过（run 48937163190）；Agent2API Cookie 读取账号绑定定向测试通过（run 48936667387）。Agent2API Ubuntu/Windows 服务端测试已通过，macOS 仍在运行（run 48936667391）。真实 Muse 账号登录与 Cookie 轮换仍未验收；聊天、图片、视频仍未完成。
 
 工作分支：`feat/muse-native-provider`
 
@@ -121,7 +121,7 @@ Runtime 必须做到：
 - `src/lib.rs`：Provider 入口，明确关闭 chat / images / videos 能力；
 - `src/account.rs`：本地 Cookie 字符串 / JSON / Base64 文本导入，要求 `hatch_sess`，限制大小与数量，公开视图不回显 Cookie。
 
-账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号尚未实现；在线会话验证与 Cookie 自动轮换/CAS 写回代码已实现，但仍需真实 Muse 账号验收。
+账号导入只做格式检查，不访问 Muse，不代表 Cookie 已经有效。没有稳定 Muse 用户 ID 时不伪造稳定身份。桌面一键导号尚未实现；在线会话验证与 Cookie 自动轮换/CAS 写回代码已实现。Provider 已声明 `refresh=true` 并提供 `token.refresh`；`token.expiring` 对无可靠过期时间的 Cookie 返回 false，避免后台反复刷新。仍需确认 Agent2API 账号页的刷新入口能触发该方法，并完成真实 Muse 账号验收。
 
 新增原生 Helper：`crates/providers/src/providers/muse_runtime/`。它以 helper-only Provider 注册 `muse.browser.v1`，并由 `wasm/muse/wasm.json` 声明 `native.helpers.v1`。当前实现 `runtime.check`（PATH 中 Chromium/Chrome 可执行文件探测）、`browser.start`（headless Chromium、独立临时 profile、DevTools 绑定 loopback、随机端口）、`browser.stop`、`context.ensure` / `context.dispose`（按宿主账号绑定管理 BrowserContext），以及 `context.set_cookies`（只接受 Cookie map，强制 `hatch_sess`，将 Cookie 设置到对应 BrowserContext 的 `https://muse.ai/` URL scope）。Cookie 值不会出现在返回值中。WASM 的 `admin.action` 可经 `native_call` 调用这些操作。Helper 不接受自定义启动参数，也不回传本机完整路径。Agent2API 集成分支现已增加宿主侧账号注入：对 context 操作移除插件传入的 account_key，改用宿主调用上下文的 account ID；Agent2Providers helper 只接受 host_account_id。此改动尚待宿主编译/测试和真实 Chromium + Muse 登录验收。代理配置仍未接入。
 
@@ -142,7 +142,7 @@ Runtime 必须做到：
 | Chat / SSE | WASM conversation + helper 分块流 | 待实现 |
 | Images / edits | Images capability + 媒体资源句柄 | 待实现 |
 | Videos / 状态 / 取消 / 取片 | 新增 `provider.media-tasks.v1` | 宿主协议阻塞 |
-| Session 检查 / Cookie 轮换 / VM 唤醒 | helper 真实执行并 CAS 写回 | 待实现 |
+| Session 检查 / Cookie 轮换 / VM 唤醒 | helper 真实执行并 CAS 写回 | Session 检查与 CAS 写回代码已实现；显式刷新能力已声明，仍待宿主 UI 实际触发与真实 Muse 账号验收；VM 唤醒未实现 |
 | Chrome Cookie 导入扩展 | 授权桌面流程或跨端粘贴导入 | 待设计 |
 | 媒体库 / 缩略图 / 任务页 | 宿主资源与跨端 UI | 待设计 |
 | Muse 自更新 | Agent2API 插件发布机制 | 不迁移 |
