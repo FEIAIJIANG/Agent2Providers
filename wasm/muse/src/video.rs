@@ -208,6 +208,9 @@ fn process_task(task: &Value) -> Result<bool> {
     let task_id = task["task_id"].as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::http(502, "视频任务缺少宿主任务 ID"))?;
+    // Tasks with a persisted upstream ID belong to a provider poller, not this
+    // local Chromium worker. Never replace upstream polling with a failed state.
+    if task["upstream_task_id"].as_str().is_some() { return Ok(true); }
     if task["status"] == "cancel_pending" {
         if task["poll_attempts"].as_u64().unwrap_or(0) == 0 {
             let _ = advance(task, "canceled", None, None)?;
