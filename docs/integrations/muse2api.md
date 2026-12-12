@@ -1,6 +1,6 @@
 # Muse2API WASM Provider + 受控浏览器 Runtime 接入方案
 
-状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI（run 48926203349）。Phase 1 已新增原生 `muse-runtime` Helper：仅实现 `runtime.check` 的 PATH 探测和 WASM 授权调用入口，等待新 CI 验证。Chromium 启动、BrowserContext、聊天、图片和视频尚未实现。
+状态：Phase 0 源码盘点已完成；WASM 账号导入骨架已提交；账号单元测试与 wasm32 编译检查已通过 CI（run 48926203349）。Phase 1 已新增原生 `muse-runtime` Helper：仅实现 `runtime.check` 的 PATH 探测和 WASM 授权调用入口，已通过 GitHub Actions（run 48928508699：helper 单元测试 + 全量原生 Provider 包编译）。Chromium 启动、BrowserContext、聊天、图片和视频尚未实现。
 
 工作分支：`feat/muse-native-provider`
 
