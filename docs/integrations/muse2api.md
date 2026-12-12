@@ -73,6 +73,7 @@ Runtime 必须做到：
 - `/api/plugin-tasks` 和 `tasks.v1` 是 WASM 插件声明的周期后台任务（签到、维护等），不是用户发起的生成任务 API。
 - `/api/task-jobs` 管理的是定时任务实例和运行记录，也不是 OpenAI Videos 的任务状态接口。
 - `core/upstream/image_tasks.rs` 是图片上游异步轮询逻辑，不是通用视频任务服务。
+- `http.managed-task.v1` / `managed_task.rs` 是受固定声明约束的 MonkeyCode 对话任务生命周期（创建、观察、读取、状态、关闭），不是任意 Provider 的视频任务接口。
 - 当前 WASM SDK 有 `tasks.v1`，但没有与 Muse `POST /v1/videos`、`GET /v1/videos/{id}`、`GET /content` 等价的 Provider 级异步视频任务契约。
 
 结论：**Agent2API 目前没有可直接复用的 Provider 视频任务 API。** 不能把 `tasks.v1` 误当成视频任务系统。
