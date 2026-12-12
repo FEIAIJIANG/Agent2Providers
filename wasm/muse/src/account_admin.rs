@@ -66,6 +66,6 @@ mod tests {
         assert_eq!(normalized_name("  My Muse  ").ok().as_deref(), Some("My Muse"));
         assert!(normalized_name("").is_err());
         assert!(normalized_name(&"x".repeat(65)).is_err());
-        assert!(normalized_name("Muse\\nAccount").is_err());
+        assert!(normalized_name("Muse\nAccount").is_err());
     }
 }
