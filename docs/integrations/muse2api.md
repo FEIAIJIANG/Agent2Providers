@@ -70,13 +70,13 @@ Muse2API 是网页自动化服务，而非普通 HTTP 反代：
 因此，浏览器执行体可以直接作为 Agent2Providers 原生 Provider 包中的 helper-only Provider 实现，Muse WASM 是唯一面向用户的 Muse API Provider。无需新增孤立的、WASM 无法调用的原生进程。
 
 **当前真正的缺口：**
-- 宿主账号绑定正在落地：Agent2API helper bridge 会覆盖并注入宿主本次调用实际选中的账号 ID，原生 helper 不再接受 WASM 自报的 account_key。该改动尚待 Agent2API 编译/测试和跨仓端到端验收。
-- Cookie 仍由 Muse WASM 从当前账号 secret 中取出并传给受限 helper；代理出口尚未注入，仍需宿主可信 egress handle 或受控代理配置。
+- 宿主账号绑定已落地并通过 Agent2API 定向测试：helper bridge 会覆盖并注入宿主本次调用实际选中的账号 ID，`context.ensure` 还会注入宿主选定的代理出口；Muse helper 不接受 WASM 自报的账号 ID。
+- Cookie 仍由 Muse WASM 从当前账号 secret 中取出并传给受限 helper；会话验证已实现固定页面检测，但真实 Muse 登录状态尚未通过有效账号验收。
 - helper 必须自己实现 Chromium 发现/启动、BrowserContext 生命周期、CDP 会话和资源清理。
 - 大媒体需要宿主资源句柄/分块读取，不能塞进 256 KiB JSON。
 - 视频需要 Provider 级持久化异步任务契约；现有周期任务和 MonkeyCode managed task 不能替代。
 
-Helper ID 固定为 `muse.browser.v1`。当前只开放 `runtime.check`、`browser.start`、`browser.stop`、`context.ensure`、`context.dispose`、`context.set_cookies`、`session.verify` 等严格 schema 操作；`session.verify` 只导航到固定 Muse 聊天页并执行内置只读状态检查；禁止任意 shell、任意 CDP method、调用方自定义 `page.evaluate`、任意路径或任意 URL。CDP 方法在 helper 内固定，WASM 不能传入任意 CDP method。
+Helper ID 固定为 `muse.browser.v1`。当前只开放 `runtime.check`、`browser.start`、`browser.stop`、`context.ensure`、`context.dispose`、`context.set_cookies`、`session.verify` 等严格 schema 操作；Cookie 刷新前只清理目标 BrowserContext 的 Cookie jar，避免旧 Cookie 残留且不影响其他账号；`session.verify` 只导航到固定 Muse 聊天页并执行内置只读状态检查；禁止任意 shell、任意 CDP method、调用方自定义 `page.evaluate`、任意路径或任意 URL。CDP 方法在 helper 内固定，WASM 不能传入任意 CDP method。
 
 账号安全要求：
 - 每个 Muse 账号独立 BrowserContext、Cookie/storage、下载目录和代理出口；
