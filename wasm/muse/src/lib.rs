@@ -45,7 +45,14 @@ fn metadata() -> Value {
             "identifier": ["uid"],
             "expiry": []
         },
-        "default_models": []
+        "default_models": [{
+            "id": "muse-image",
+            "name": "Muse Image",
+            "kind": "image",
+            "output_modalities": ["image"],
+            "supports_image_generation": true,
+            "supports_image_editing": false
+        }]
     })
 }
 
@@ -225,10 +232,11 @@ fn materialize_image_resource(account_key: &str, media: &Value) -> Result<Value>
     Ok(json!({"resource":resource.id}))
 }
 
-fn generate_image(params: &Value) -> Result<Value> {
-    let prompt = params["payload"]["prompt"].as_str()
-        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
-        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
+fn generate_image_prompt(prompt: &str) -> Result<Value> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.len() > 32 * 1024 - 128 {
+        return Err(Error::http(400, "图片提示词为空或超过 32 KiB 限制"));
+    }
     let _lock = sdk::AccountLock::acquire()?;
     let record = sdk::account()?;
     if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
@@ -267,6 +275,28 @@ fn generate_image(params: &Value) -> Result<Value> {
     Ok(sdk::images::response(vec![image], json!({})))
 }
 
+fn generate_image(params: &Value) -> Result<Value> {
+    let prompt = params["payload"]["prompt"].as_str()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
+        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
+    generate_image_prompt(prompt)
+}
+
+fn images_generate(params: &Value) -> Result<Value> {
+    let body = &params["body"];
+    let prompt = body["prompt"].as_str()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 32 * 1024 - 128)
+        .ok_or_else(|| Error::http(400, "图片提示词为空或超过 32 KiB 限制"))?;
+    if body["n"].as_u64().is_some_and(|count| count != 1) {
+        return Err(Error::http(400, "Muse 图片生成当前每次只支持 n=1"));
+    }
+    let mut result = generate_image_prompt(prompt)?;
+    if let Some(model) = body["model"].as_str() {
+        result["model"] = json!(model);
+    }
+    Ok(result)
+}
+
 fn handle(method: &str, params: Value) -> Result<Value> {
     match method {
         "init" => Ok(json!([metadata()])),
@@ -275,6 +305,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
         "conversation" => { chat::forward(&params)?; Ok(Value::Null) },
+        "images.generate" => images_generate(&params),
+        "images.edit" => Err(Error::http(501, "Muse 图片编辑和参考素材上传尚未接入")),
         // Explicit refresh entry point. The host-bound account context supplies
         // the trusted account identity to every native helper operation.
         "token.refresh" => refresh_session(&params),
@@ -352,9 +384,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             sdk::native_call("muse.browser.v1", operation, payload)
         },
         "images.capabilities" => Ok(json!({
-            "generation": false,
+            "generation": true,
             "editing": false,
-            "reason": "Muse 页面会话验证已接入；聊天与图片生成仍在开发"
+            "reason": "Muse 图片生成已接入受控浏览器和宿主资源通道；真实账号验收仍待完成"
         })),
         _ => Err(Error::unsupported()),
     }
