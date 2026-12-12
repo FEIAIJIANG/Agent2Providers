@@ -453,7 +453,7 @@ async fn verify_session(
             "expression": INSPECT,
             "returnByValue": true,
             "awaitPromise": true
-        }), &target_id).await?;
+        })).await?;
         let raw = evaluated["result"]["result"]["value"].as_str().unwrap_or("{}");
         let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         if state["ready"].as_bool() == Some(true) {
