@@ -7,6 +7,7 @@
 
 mod account;
 mod chat;
+mod tasks;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
@@ -487,6 +488,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         // Do not trigger speculative background refreshes; expose the explicit
         // refresh action through the host's account refresh affordance instead.
         "token.expiring" => Ok(json!(false)),
+        "tasks.list" => Ok(tasks::list()),
+        "tasks.categories" => Ok(tasks::categories()),
+        "tasks.run" => tasks::run(&params),
         "admin.action" if params["action"] == "session.refresh" => refresh_session(&params),
         "admin.action" if params["action"] == "session.check" => check_session(&params),
         "admin.action" if params["action"] == "media.generate_image" => generate_image(&params),
