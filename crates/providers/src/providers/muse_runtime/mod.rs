@@ -557,6 +557,7 @@ async fn verify_session(
 
 async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
+    let _ = media::clear_uploads(browser, account_key).await;
     let mut slot = browser.lock().await;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     let Some(context) = runtime.contexts.get(account_key) else { return Ok(json!({"disposed":false})); };
