@@ -209,12 +209,6 @@
       "label": "QuWork",
       "order": 33,
       "default_enabled": true
-    },
-    {
-      "id": "muse",
-      "label": "Muse2API（账号导入预览）",
-      "order": 34,
-      "default_enabled": false
     }
   ],
   "icons": "assets",
