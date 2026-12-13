@@ -56,6 +56,12 @@ fn metadata() -> Value {
             "output_modalities": ["image"],
             "supports_image_generation": true,
             "supports_image_editing": true
+        }, {
+            "id": "muse-video",
+            "name": "Muse Video",
+            "kind": "video",
+            "output_modalities": ["video"],
+            "supports_video_generation": true
         }]
     })
 }
