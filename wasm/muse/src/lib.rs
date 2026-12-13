@@ -612,6 +612,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "admin.action" if params["action"] == "session.check" => check_session(&params),
         "admin.action" if params["action"] == "media.generate_image" => generate_image(&params),
         "admin.action" if params["action"] == "media.generate_video" => video::create(&params),
+        "admin.action" if params["action"] == "media.cancel_video_generation" => video::cancel_active(&params),
         "admin.action" => {
             let operation = match params["action"].as_str() {
                 Some("runtime.check") => "runtime.check",
