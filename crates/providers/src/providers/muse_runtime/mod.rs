@@ -63,6 +63,8 @@ struct BrowserContext {
     target_id: Option<String>,
     media: Option<media::MediaHandle>,
     uploads: HashMap<String, media::UploadHandle>,
+    active_video_task: Option<String>,
+    cancel_video_task: Option<String>,
 }
 
 impl BrowserRuntime {
@@ -476,6 +478,7 @@ async fn ensure_context(
         .ok_or_else(|| "Chromium 未返回 BrowserContext 标识".to_string())?.to_string();
     runtime.contexts.insert(account_key.to_string(), BrowserContext {
         id, proxy_server, target_id: None, media: None, uploads: HashMap::new(),
+        active_video_task: None, cancel_video_task: None,
     });
     Ok(json!({"ready":true,"reused":false}))
 }
@@ -822,24 +825,30 @@ impl Provider for MuseRuntimeProvider {
                 }
                 OP_MEDIA_GENERATE_VIDEO => {
                     let fields = payload.as_object().ok_or_else(|| "视频生成参数无效".to_string())?;
-                    if fields.len() != 4 { return Err("视频生成只接受宿主账号、提示词、时长和宽高比".to_string()); }
+                    if fields.len() != 5 { return Err("视频生成只接受宿主账号、任务 ID、提示词、时长和宽高比".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    let task_id = fields.get("task_id").and_then(Value::as_str)
+                        .filter(|value| !value.is_empty() && value.len() <= 128)
+                        .ok_or_else(|| "视频任务 ID 无效".to_string())?;
                     let prompt = fields.get("prompt").and_then(Value::as_str)
                         .ok_or_else(|| "视频提示词必须是文本".to_string())?;
                     let duration = fields.get("duration_seconds").and_then(Value::as_u64)
                         .ok_or_else(|| "视频时长无效".to_string())?;
                     let aspect = fields.get("aspect_ratio").and_then(Value::as_str)
                         .ok_or_else(|| "视频宽高比无效".to_string())?;
-                    media::generate_video(&self.browser, key, prompt, duration, aspect).await
+                    media::generate_video(&self.browser, key, task_id, prompt, duration, aspect).await
                 }
                 OP_MEDIA_CANCEL_VIDEO => {
                     let fields = payload.as_object().ok_or_else(|| "视频取消参数无效".to_string())?;
-                    if fields.len() != 1 { return Err("视频取消只接受宿主账号绑定".to_string()); }
+                    if fields.len() != 2 { return Err("视频取消只接受宿主账号绑定和任务 ID".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
-                    media::cancel_video_generation(&self.browser, key).await
+                    let task_id = fields.get("task_id").and_then(Value::as_str)
+                        .filter(|value| !value.is_empty() && value.len() <= 128)
+                        .ok_or_else(|| "视频任务 ID 无效".to_string())?;
+                    media::cancel_video_generation(&self.browser, key, task_id).await
                 }
                 OP_MEDIA_PREPARE_IMAGE => {
                     let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
