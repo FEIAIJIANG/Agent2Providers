@@ -11,7 +11,7 @@
   ],
   "origins": [],
   "memory_mib": 64,
-  "concurrency": 1,
+  "concurrency": 2,
   "helpers": [
     "muse.browser.v1"
   ]
