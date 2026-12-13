@@ -128,6 +128,40 @@ fn browser_session() -> Result<()> {
     }
 }
 
+fn validate_video_chunk(
+    chunk: &Value,
+    media_id: &str,
+    mime: &str,
+    offset: u64,
+    requested: u64,
+    total: u64,
+) -> Result<(String, u64)> {
+    use base64::Engine as _;
+
+    let data = chunk["data"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 64 * 1024)
+        .ok_or_else(|| Error::http(502, "Muse 视频分片无效"))?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(data)
+        .map_err(|_| Error::http(502, "Muse 视频分片 Base64 无效"))?;
+    let length = u64::try_from(decoded.len())
+        .map_err(|_| Error::http(502, "Muse 视频分片长度无效"))?;
+    let next = offset.saturating_add(length);
+    if length == 0
+        || length > requested
+        || next > total
+        || chunk["media_id"].as_str() != Some(media_id)
+        || chunk["mime"].as_str() != Some(mime)
+        || chunk["offset"].as_u64() != Some(offset)
+        || chunk["length"].as_u64() != Some(length)
+        || chunk["next_offset"].as_u64() != Some(next)
+        || chunk["total_size"].as_u64() != Some(total)
+        || chunk["done"] != (next == total)
+    {
+        return Err(Error::http(502, "Muse 视频分片元数据、顺序或长度校验失败"));
+    }
+    Ok((data.to_string(), next))
+}
+
 fn upload_video(task_id: &str, media: &Value) -> Result<String> {
     let media_id = media["media_id"].as_str()
         .filter(|value| !value.is_empty() && value.len() <= 128)
@@ -151,6 +185,9 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
             .ok_or_else(|| Error::http(502, "宿主未返回视频资源 ID"))?
             .to_string();
         created_resource = Some(resource_id.clone());
+        if begun["offset"].as_u64() != Some(0) || begun["mime"].as_str() != Some(mime) {
+            return Err(Error::http(502, "宿主视频资源初始化状态与请求不一致"));
+        }
         let mut offset = 0u64;
         while offset < size {
             if canceled(task_id)? {
@@ -163,17 +200,15 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
                 "offset":offset,
                 "length":length
             }))?;
-            let data = chunk["data"].as_str()
-                .filter(|value| !value.is_empty() && value.len() <= 64 * 1024)
-                .ok_or_else(|| Error::http(502, "Muse 视频分片无效"))?;
+            let (data, next) = validate_video_chunk(&chunk, media_id, mime, offset, length, size)?;
             let appended = sdk::native_call(ASSETS_HELPER, "media.asset.append", json!({
                 "resource_id":resource_id,
                 "offset":offset,
                 "data":data
             }))?;
-            let next = appended["next_offset"].as_u64()
-                .filter(|next| *next > offset && *next <= size)
-                .ok_or_else(|| Error::http(502, "宿主视频上传偏移异常"))?;
+            if appended["next_offset"].as_u64() != Some(next) {
+                return Err(Error::http(502, "宿主视频上传确认偏移与已校验分片不一致"));
+            }
             offset = next;
         }
         if canceled(task_id)? {
@@ -326,6 +361,48 @@ pub fn run_worker() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_video_chunks_and_rejects_metadata_or_payload_mismatch() {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"video");
+        let valid = json!({
+            "media_id":"media-1",
+            "mime":"video/mp4",
+            "offset":0,
+            "next_offset":5,
+            "length":5,
+            "total_size":5,
+            "done":true,
+            "data":encoded
+        });
+        let (data, next) = validate_video_chunk(&valid, "media-1", "video/mp4", 0, 5, 5)
+            .expect("valid video chunk");
+        assert_eq!(data, encoded);
+        assert_eq!(next, 5);
+
+        let mut wrong_offset = valid.clone();
+        wrong_offset["offset"] = json!(1);
+        assert!(validate_video_chunk(&wrong_offset, "media-1", "video/mp4", 0, 5, 5).is_err());
+
+        let mut wrong_mime = valid.clone();
+        wrong_mime["mime"] = json!("video/webm");
+        assert!(validate_video_chunk(&wrong_mime, "media-1", "video/mp4", 0, 5, 5).is_err());
+
+        let mut wrong_total = valid.clone();
+        wrong_total["total_size"] = json!(6);
+        assert!(validate_video_chunk(&wrong_total, "media-1", "video/mp4", 0, 5, 5).is_err());
+
+        let mut wrong_length = valid.clone();
+        wrong_length["length"] = json!(4);
+        assert!(validate_video_chunk(&wrong_length, "media-1", "video/mp4", 0, 5, 5).is_err());
+
+        let mut wrong_data = valid.clone();
+        wrong_data["data"] = json!("not-base64!");
+        assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 5, 5).is_err());
+
+        assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 4, 5).is_err());
+    }
 
     #[test]
     fn validates_supported_video_requests_and_bounds() {
