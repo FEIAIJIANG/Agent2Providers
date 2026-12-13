@@ -117,7 +117,7 @@ pub fn run(params: &Value) -> Result<Value> {
             );
             match result["status"].as_str() {
                 Some("ready") => Ok(tasks::result(true, &format!("Muse Chromium Runtime 正常。{details}。未读取或输出代理地址、密码和 Cookie。"))),
-                Some("browser_stopped") => Ok(tasks::result(false, &format!("已找到 Chromium，但浏览器进程尚未启动；执行 Muse 登录检查或生成任务时会按需启动。{details}。"))),
+                Some("browser_stopped") => Ok(tasks::result(true, &format!("已找到 Chromium；浏览器当前处于按需待机状态，执行 Muse 登录检查或生成任务时会自动启动。{details}。"))),
                 _ => Ok(tasks::result(false, &format!("未找到 Chromium/Chrome；请安装浏览器并确认其可从 PATH 访问。{details}。"))),
             }
         }
