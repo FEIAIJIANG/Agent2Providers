@@ -614,6 +614,10 @@ pub(super) async fn generate_video(
             context.cancel_video_task = None;
             return Err("视频任务在提交前已收到取消请求".to_string());
         }
+        // A cancellation can arrive after generation has returned but while the
+        // host is persisting the media. The task store remains authoritative; a
+        // stale native flag from that terminal task must not affect the next job.
+        context.cancel_video_task = None;
         context.active_video_task = Some(task_id.to_string());
     }
 
