@@ -7,7 +7,7 @@ const ASSETS_HELPER: &str = "agent2api.media-assets.v1";
 const BROWSER_HELPER: &str = "muse.browser.v1";
 const ACCOUNT_KEY: &str = "host-bound-account";
 const CHUNK_BYTES: u64 = 48 * 1024;
-const MAX_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 
 fn validate_request(prompt: &str, duration: u64, aspect: &str) -> Result<()> {
     if prompt.trim().is_empty() || prompt.len() > 32 * 1024 - 256 {
@@ -153,6 +153,13 @@ fn browser_session() -> Result<()> {
     }
 }
 
+fn validate_video_size(size: u64) -> Result<()> {
+    if size == 0 || size > MAX_VIDEO_BYTES {
+        return Err(Error::http(413, "视频超过 512 MiB 的宿主持久化上传上限"));
+    }
+    Ok(())
+}
+
 fn validate_video_signature(mime: &str, bytes: &[u8]) -> Result<()> {
     let valid = match mime {
         "video/mp4" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
@@ -207,8 +214,9 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
         .filter(|value| !value.is_empty() && value.len() <= 128)
         .ok_or_else(|| Error::http(502, "Muse 未返回有效视频句柄"))?;
     let mime = media["mime"].as_str().unwrap_or("");
-    let size = media["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_VIDEO_BYTES)
-        .ok_or_else(|| Error::http(413, "视频超过 64 MiB 的宿主持久化上传上限"))?;
+    let size = media["size"].as_u64()
+        .ok_or_else(|| Error::http(502, "Muse 未返回有效视频文件大小"))?;
+    validate_video_size(size)?;
     if !matches!(mime, "video/mp4" | "video/webm") {
         return Err(Error::http(502, "Muse 返回了不支持的视频格式"));
     }
@@ -447,6 +455,14 @@ mod tests {
         assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 11, 12).is_err());
+    }
+
+    #[test]
+    fn accepts_video_sizes_through_native_runtime_limit() {
+        assert!(validate_video_size(1).is_ok());
+        assert!(validate_video_size(MAX_VIDEO_BYTES).is_ok());
+        assert_eq!(validate_video_size(MAX_VIDEO_BYTES + 1).unwrap_err().status, 413);
+        assert_eq!(validate_video_size(0).unwrap_err().status, 413);
     }
 
     #[test]
