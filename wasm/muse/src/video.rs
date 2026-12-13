@@ -122,8 +122,11 @@ pub fn cancel_active(params: &Value) -> Result<Value> {
     if result["cancel_recorded"] != true {
         return Err(Error::http(409, "Muse Runtime 未能登记当前任务的取消请求"));
     }
-    let stop_clicked = result["clicked"] == true;
-    Ok(json!({
+    Ok(cancel_response(task_id, result["clicked"] == true))
+}
+
+fn cancel_response(task_id: &str, stop_clicked: bool) -> Value {
+    json!({
         "task_id":task_id,
         "status":"cancel_pending",
         "cancel_recorded":true,
@@ -133,7 +136,7 @@ pub fn cancel_active(params: &Value) -> Result<Value> {
         } else {
             "取消请求已持久登记，但当前页面尚未确认停止按钮；工作器会在安全边界检查取消状态"
         }
-    }))
+    })
 }
 
 fn browser_session() -> Result<()> {
@@ -461,6 +464,19 @@ mod tests {
         assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 11, 12).is_err());
+    }
+
+    #[test]
+    fn cancel_response_distinguishes_recorded_intent_from_stop_confirmation() {
+        let stopped = cancel_response("task-1", true);
+        assert_eq!(stopped["cancel_recorded"], true);
+        assert_eq!(stopped["stop_clicked"], true);
+        assert!(stopped["message"].as_str().unwrap_or("").contains("发送停止操作"));
+
+        let pending = cancel_response("task-2", false);
+        assert_eq!(pending["cancel_recorded"], true);
+        assert_eq!(pending["stop_clicked"], false);
+        assert!(pending["message"].as_str().unwrap_or("").contains("尚未确认停止按钮"));
     }
 
     #[test]
