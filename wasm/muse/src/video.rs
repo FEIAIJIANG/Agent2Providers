@@ -463,6 +463,18 @@ mod tests {
         wrong_data["data"] = json!("not-base64!");
         assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 12, 12).is_err());
 
+        let mut wrong_media = valid.clone();
+        wrong_media["media_id"] = json!("another-resource");
+        assert!(validate_video_chunk(&wrong_media, "media-1", "video/mp4", 0, 12, 12).is_err());
+
+        let mut empty_data = valid.clone();
+        empty_data["data"] = json!("");
+        assert!(validate_video_chunk(&empty_data, "media-1", "video/mp4", 0, 12, 12).is_err());
+
+        let mut oversized_encoded = valid.clone();
+        oversized_encoded["data"] = json!("A".repeat(64 * 1024 + 4));
+        assert!(validate_video_chunk(&oversized_encoded, "media-1", "video/mp4", 0, 12, 12).is_err());
+
         assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 11, 12).is_err());
     }
 
@@ -492,6 +504,8 @@ mod tests {
         assert!(validate_video_signature("video/mp4", b"\x00\x00\x00\x18ftypisom").is_ok());
         assert!(validate_video_signature("video/webm", &[0x1A, 0x45, 0xDF, 0xA3, 0x00]).is_ok());
         assert!(validate_video_signature("video/mp4", b"not a video file").is_err());
+        assert!(validate_video_signature("video/mp4", b"\\x00\\x00\\x00\\x18fty").is_err());
+        assert!(validate_video_signature("video/mp4", b"\\x00\\x00\\x00\\x18ftyp").is_err());
         assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
     }
