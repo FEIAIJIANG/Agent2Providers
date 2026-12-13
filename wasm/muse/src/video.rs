@@ -116,10 +116,11 @@ pub fn cancel_active(params: &Value) -> Result<Value> {
         return Err(Error::http(409, "视频任务当前没有待确认的取消请求"));
     }
     let result = sdk::native_call(BROWSER_HELPER, "media.cancel_video_generation", json!({
-        "account_key":ACCOUNT_KEY
+        "account_key":ACCOUNT_KEY,
+        "task_id":task_id
     }))?;
-    if result["clicked"] != true {
-        return Err(Error::http(409, "Muse 页面没有可用的停止控件；任务仍保持取消待确认状态"));
+    if result["cancel_recorded"] != true {
+        return Err(Error::http(409, "Muse Runtime 未能登记当前任务的取消请求"));
     }
     Ok(json!({
         "task_id":task_id,
@@ -313,8 +314,12 @@ fn process_task(task: &Value) -> Result<bool> {
     if canceled(task_id)? { return Ok(true); }
     let generated = (|| -> Result<Value> {
         browser_session()?;
+        if canceled(task_id)? {
+            return Err(Error::http(409, "视频任务在浏览器会话准备期间收到取消请求"));
+        }
         sdk::native_call(BROWSER_HELPER, "media.generate_video", json!({
             "account_key":ACCOUNT_KEY,
+            "task_id":task_id,
             "prompt":prompt,
             "duration_seconds":duration,
             "aspect_ratio":aspect
