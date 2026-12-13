@@ -1078,7 +1078,7 @@ mod tests {
         assert!(read_chunk(&browser, "media-test", media_id, prepared["size"].as_u64().unwrap_or(1), 32).await.is_err());
         clear(&browser, "media-test", media_id).await.expect("media handle should clear");
 
-        let video = generate_video(&browser, "media-test", "a slow ocean wave", 6, "16:9").await
+        let video = generate_video(&browser, "media-test", "task-video-1", "a slow ocean wave", 6, "16:9").await
             .expect("video generation should wait for a new assistant video attachment");
         let video_id = video["media_id"].as_str().expect("video media id");
         assert_eq!(video["mime"], "video/mp4");
