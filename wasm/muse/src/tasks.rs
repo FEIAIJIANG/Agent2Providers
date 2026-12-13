@@ -103,10 +103,22 @@ pub fn run(params: &Value) -> Result<Value> {
     match task_id {
         RUNTIME_CHECK => {
             let result = super::check_runtime(params)?;
+            let proxy = result["proxyMode"].as_str().unwrap_or("not_configured");
+            let contexts = result["contextCount"].as_u64().unwrap_or(0);
+            let account_context = result["accountContext"] == true;
+            let proxy_configured = result["accountProxyConfigured"] == true;
+            let uploads = result["pendingUploads"].as_u64().unwrap_or(0);
+            let media_active = result["mediaActive"] == true;
+            let platform = result["platform"].as_str().unwrap_or("unknown");
+            let architecture = result["architecture"].as_str().unwrap_or("unknown");
+            let details = format!(
+                "账号隔离上下文：{}；活动上下文总数：{contexts}；代理模式：{proxy}；账号代理已配置：{proxy_configured}；待上传参考素材：{uploads}；媒体任务活动：{media_active}；运行平台：{platform}/{architecture}",
+                if account_context { "已建立" } else { "尚未建立" }
+            );
             match result["status"].as_str() {
-                Some("ready") => Ok(tasks::result(true, "Muse Chromium Runtime 正常；浏览器进程与账号隔离上下文状态已检查。")),
-                Some("browser_stopped") => Ok(tasks::result(false, "已找到 Chromium，但浏览器进程尚未启动；执行 Muse 登录检查或生成任务时会按需启动。")),
-                _ => Ok(tasks::result(false, "未找到 Chromium/Chrome；请安装浏览器并确认其可从 PATH 访问。")),
+                Some("ready") => Ok(tasks::result(true, &format!("Muse Chromium Runtime 正常。{details}。未读取或输出代理地址、密码和 Cookie。"))),
+                Some("browser_stopped") => Ok(tasks::result(false, &format!("已找到 Chromium，但浏览器进程尚未启动；执行 Muse 登录检查或生成任务时会按需启动。{details}。"))),
+                _ => Ok(tasks::result(false, &format!("未找到 Chromium/Chrome；请安装浏览器并确认其可从 PATH 访问。{details}。"))),
             }
         }
         SESSION_CHECK => {
