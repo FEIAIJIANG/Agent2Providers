@@ -139,7 +139,7 @@ async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
     let mut slot = browser.lock().await;
     let Some(runtime) = slot.as_mut() else {
         return json!({"running":false,"context_count":0,"account_context":false,
-            "account_proxy_configured":false,"pending_uploads":0,"media_active":false});
+            "account_proxy_configured":false,"pending_uploads":0,"media_active":false,"video_generation_active":false});
     };
     let running = runtime.is_running().await;
     let context = runtime.contexts.get(account_key);
@@ -150,7 +150,8 @@ async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
         "account_proxy_configured":context.and_then(|item| item.proxy_server.as_ref()).is_some(),
         "proxy_mode":match context { None => "not_configured", Some(item) if item.proxy_server.is_some() => "proxy", Some(_) => "direct" },
         "pending_uploads":context.map(|item| item.uploads.len()).unwrap_or(0),
-        "media_active":context.and_then(|item| item.media.as_ref()).is_some()
+        "media_active":context.is_some_and(|item| item.media.is_some() || item.active_video_task.is_some()),
+        "video_generation_active":context.is_some_and(|item| item.active_video_task.is_some())
     })
 }
 
