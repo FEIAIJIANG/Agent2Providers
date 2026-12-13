@@ -122,11 +122,17 @@ pub fn cancel_active(params: &Value) -> Result<Value> {
     if result["cancel_recorded"] != true {
         return Err(Error::http(409, "Muse Runtime 未能登记当前任务的取消请求"));
     }
+    let stop_clicked = result["clicked"] == true;
     Ok(json!({
         "task_id":task_id,
         "status":"cancel_pending",
-        "stop_clicked":true,
-        "message":"已向当前账号的 Muse 生成页面发送停止操作；任务将在工作器确认停止后进入终态"
+        "cancel_recorded":true,
+        "stop_clicked":stop_clicked,
+        "message":if stop_clicked {
+            "已向当前账号的 Muse 生成页面发送停止操作；任务将在工作器确认停止后进入终态"
+        } else {
+            "取消请求已持久登记，但当前页面尚未确认停止按钮；工作器会在安全边界检查取消状态"
+        }
     }))
 }
 
