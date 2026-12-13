@@ -470,6 +470,11 @@ async fn click_video_stop(port: u16, target_id: &str) -> Result<bool, String> {
     Ok(state["clicked"] == true)
 }
 
+fn video_cancel_matches(active_task: Option<&str>, cancel_task: Option<&str>, task_id: &str) -> bool {
+    cancel_task == Some(task_id)
+        && active_task.is_none_or(|active| active == task_id)
+}
+
 async fn video_cancel_requested(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
@@ -479,7 +484,7 @@ async fn video_cancel_requested(
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     let context = runtime.contexts.get_mut(account_key)
         .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
-    Ok(context.cancel_video_task.as_deref() == Some(task_id))
+    Ok(video_cancel_matches(context.active_video_task.as_deref(), context.cancel_video_task.as_deref(), task_id))
 }
 
 /// Cancellation is recorded even if generation has not exposed its stop button yet.
@@ -940,6 +945,15 @@ pub(super) async fn clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_cancellation_is_scoped_to_the_active_or_pending_task() {
+        assert!(video_cancel_matches(None, Some("task-a"), "task-a"));
+        assert!(video_cancel_matches(Some("task-a"), Some("task-a"), "task-a"));
+        assert!(!video_cancel_matches(Some("task-b"), Some("task-a"), "task-a"));
+        assert!(!video_cancel_matches(Some("task-a"), Some("task-b"), "task-a"));
+        assert!(!video_cancel_matches(None, None, "task-a"));
+    }
 
     #[test]
     fn video_request_validation_is_bounded() {
