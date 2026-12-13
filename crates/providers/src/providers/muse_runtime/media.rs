@@ -439,6 +439,60 @@ async fn video_sources(
         .map_err(|_| "Muse 视频附件列表格式无效".to_string())
 }
 
+/// Click only the active Muse composer stop control for this account's page.
+/// The browser context is account-scoped; no other account or tab is touched.
+pub(super) async fn cancel_video_generation(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    if !super::valid_account_key(account_key) {
+        return Err("宿主账号标识无效".to_string());
+    }
+    let (port, target_id) = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await {
+            return Err("Chromium Runtime 已停止".to_string());
+        }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        let target = context.target_id.clone()
+            .ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
+        (runtime.port, target)
+    };
+    const CANCEL: &str = r#"JSON.stringify((() => {
+        const visible = element => !!element && element.getClientRects().length > 0
+            && getComputedStyle(element).visibility !== 'hidden';
+        const textarea = [...document.querySelectorAll('textarea')].find(visible);
+        if (!textarea) return {clicked:false,reason:'composer_unavailable'};
+        const form = textarea.closest('form');
+        const roots = form ? [form] : (() => {
+            const result = []; let node = textarea.parentElement;
+            for (let i=0;i<5 && node && node!==document.body;i++,node=node.parentElement) result.push(node);
+            return result;
+        })();
+        const candidates = roots.flatMap(root => [
+            ...root.querySelectorAll('[data-testid="hatch-composer-stop-button"]'),
+            ...root.querySelectorAll('button[aria-label*="Stop" i],button[aria-label*="停止"]')
+        ]);
+        const button = candidates.find(element => visible(element) && !element.disabled);
+        if (!button) return {clicked:false,reason:'stop_control_unavailable'};
+        button.click();
+        return {clicked:true};
+    })())"#;
+    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+        "expression":CANCEL,"returnByValue":true
+    })).await?;
+    let state = evaluated["result"]["value"].as_str()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .unwrap_or_else(|| json!({}));
+    if state["clicked"] == true {
+        Ok(json!({"clicked":true,"account_context":true}))
+    } else {
+        Ok(json!({"clicked":false,"reason":state["reason"]}))
+    }
+}
+
 async fn wait_for_new_video(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
