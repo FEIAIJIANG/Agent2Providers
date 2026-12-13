@@ -382,7 +382,7 @@ fn process_task(task: &Value) -> Result<bool> {
             return Err(error);
         }
     };
-    // media.asset.seal atomically seals the file and completes the associated task.
+    // The host seals the file first, then CAS-advances its associated task to completed.
     let current = get_task(task_id)?;
     if current["status"] != "completed" {
         if current["status"] == "cancel_pending" {
