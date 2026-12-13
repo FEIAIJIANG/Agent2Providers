@@ -33,6 +33,7 @@ const OP_CONTEXT_GET_COOKIES: &str = "context.get_cookies";
 const OP_CHAT_SEND: &str = "chat.send";
 const OP_MEDIA_GENERATE_IMAGE: &str = "media.generate_image";
 const OP_MEDIA_GENERATE_VIDEO: &str = "media.generate_video";
+const OP_MEDIA_CANCEL_VIDEO: &str = "media.cancel_video_generation";
 const OP_MEDIA_PREPARE_IMAGE: &str = "media.prepare_latest_image";
 const OP_MEDIA_READ_CHUNK: &str = "media.read_chunk";
 const OP_MEDIA_CLEAR: &str = "media.clear";
@@ -710,7 +711,7 @@ impl Provider for MuseRuntimeProvider {
     fn native_helpers(&self) -> Vec<Value> {
         vec![json!({
             "id": HELPER_ID,
-            "operations": [OP_RUNTIME_CHECK, OP_RUNTIME_STATUS, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_GENERATE_VIDEO, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS],
+            "operations": [OP_RUNTIME_CHECK, OP_RUNTIME_STATUS, OP_BROWSER_START, OP_BROWSER_STOP, OP_CONTEXT_ENSURE, OP_CONTEXT_DISPOSE, OP_CONTEXT_SET_COOKIES, OP_SESSION_VERIFY, OP_CONTEXT_GET_COOKIES, OP_CHAT_SEND, OP_MEDIA_GENERATE_IMAGE, OP_MEDIA_GENERATE_VIDEO, OP_MEDIA_CANCEL_VIDEO, OP_MEDIA_PREPARE_IMAGE, OP_MEDIA_READ_CHUNK, OP_MEDIA_CLEAR, OP_MEDIA_UPLOAD_BEGIN, OP_MEDIA_UPLOAD_CHUNK, OP_MEDIA_UPLOAD_ATTACH, OP_MEDIA_CLEAR_UPLOADS],
         })]
     }
 
@@ -831,6 +832,14 @@ impl Provider for MuseRuntimeProvider {
                     let aspect = fields.get("aspect_ratio").and_then(Value::as_str)
                         .ok_or_else(|| "视频宽高比无效".to_string())?;
                     media::generate_video(&self.browser, key, prompt, duration, aspect).await
+                }
+                OP_MEDIA_CANCEL_VIDEO => {
+                    let fields = payload.as_object().ok_or_else(|| "视频取消参数无效".to_string())?;
+                    if fields.len() != 1 { return Err("视频取消只接受宿主账号绑定".to_string()); }
+                    let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
+                        .ok_or_else(|| "宿主账号绑定无效".to_string())?;
+                    media::cancel_video_generation(&self.browser, key).await
                 }
                 OP_MEDIA_PREPARE_IMAGE => {
                     let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
