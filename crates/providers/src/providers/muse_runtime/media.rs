@@ -1106,6 +1106,39 @@ mod tests {
         assert_eq!(video_chunk["mime"], "video/mp4");
         assert_eq!(video_chunk["done"], true);
         assert_eq!(video_chunk["length"], 16);
+
+        cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":r#"(() => {
+                const stop = document.createElement('button');
+                stop.setAttribute('data-testid','hatch-composer-stop-button');
+                stop.addEventListener('click', () => stop.dataset.clicked = 'true');
+                document.querySelector('#composer').appendChild(stop);
+                return true;
+            })()"#,
+            "returnByValue":true
+        })).await.expect("fake Muse stop control should be added");
+        {
+            let mut slot = browser.lock().await;
+            let context = slot.as_mut().expect("Chromium runtime")
+                .contexts.get_mut("media-test").expect("media context");
+            context.active_video_task = Some("task-cancel-1".to_string());
+        }
+        let cancellation = cancel_video_generation(&browser, "media-test", "task-cancel-1").await
+            .expect("account-scoped video stop should be accepted");
+        assert_eq!(cancellation["cancel_recorded"], true);
+        assert_eq!(cancellation["clicked"], true);
+        let clicked = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+            "expression":"document.querySelector('[data-testid=\\\"hatch-composer-stop-button\\\"]').dataset.clicked === 'true'",
+            "returnByValue":true
+        })).await.expect("stop click should be observable");
+        assert_eq!(clicked["result"]["value"], true);
+        {
+            let mut slot = browser.lock().await;
+            let context = slot.as_mut().expect("Chromium runtime")
+                .contexts.get_mut("media-test").expect("media context");
+            context.active_video_task = None;
+            context.cancel_video_task = None;
+        }
         clear(&browser, "media-test", video_id).await.expect("video handle should clear");
         let _ = stop_browser(&browser).await;
     }
