@@ -440,26 +440,7 @@ async fn video_sources(
 }
 
 /// Click only the active Muse composer stop control for this account's page.
-/// The browser context is account-scoped; no other account or tab is touched.
-pub(super) async fn cancel_video_generation(
-    browser: &Mutex<Option<BrowserRuntime>>,
-    account_key: &str,
-) -> Result<Value, String> {
-    if !super::valid_account_key(account_key) {
-        return Err("宿主账号标识无效".to_string());
-    }
-    let (port, target_id) = {
-        let mut slot = browser.lock().await;
-        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
-        if !runtime.is_running().await {
-            return Err("Chromium Runtime 已停止".to_string());
-        }
-        let context = runtime.contexts.get_mut(account_key)
-            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
-        let target = context.target_id.clone()
-            .ok_or_else(|| "Muse 页面尚未初始化".to_string())?;
-        (runtime.port, target)
-    };
+async fn click_video_stop(port: u16, target_id: &str) -> Result<bool, String> {
     const CANCEL: &str = r#"JSON.stringify((() => {
         const visible = element => !!element && element.getClientRects().length > 0
             && getComputedStyle(element).visibility !== 'hidden';
@@ -480,22 +461,68 @@ pub(super) async fn cancel_video_generation(
         button.click();
         return {clicked:true};
     })())"#;
-    let evaluated = cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
+    let evaluated = cdp_command_for_target(port, target_id, "Runtime.evaluate", json!({
         "expression":CANCEL,"returnByValue":true
     })).await?;
     let state = evaluated["result"]["value"].as_str()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .unwrap_or_else(|| json!({}));
-    if state["clicked"] == true {
-        Ok(json!({"clicked":true,"account_context":true}))
-    } else {
-        Ok(json!({"clicked":false,"reason":state["reason"]}))
+    Ok(state["clicked"] == true)
+}
+
+async fn video_cancel_requested(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    task_id: &str,
+) -> Result<bool, String> {
+    let mut slot = browser.lock().await;
+    let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+    let context = runtime.contexts.get_mut(account_key)
+        .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+    Ok(context.cancel_video_task.as_deref() == Some(task_id))
+}
+
+/// Cancellation is recorded even if generation has not exposed its stop button yet.
+/// The generation coroutine checks this task-scoped flag before submission and while polling.
+pub(super) async fn cancel_video_generation(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    task_id: &str,
+) -> Result<Value, String> {
+    if !super::valid_account_key(account_key) || task_id.is_empty() || task_id.len() > 128 {
+        return Err("宿主账号或视频任务标识无效".to_string());
     }
+    let target = {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        if !runtime.is_running().await {
+            return Err("Chromium Runtime 已停止".to_string());
+        }
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        if context.active_video_task.as_deref().is_some_and(|active| active != task_id) {
+            return Err("该账号当前执行的是另一个视频任务".to_string());
+        }
+        context.cancel_video_task = Some(task_id.to_string());
+        (runtime.port, context.target_id.clone())
+    };
+    let clicked = if let Some(target_id) = target.1 {
+        click_video_stop(target.0, &target_id).await.unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(json!({
+        "cancel_recorded":true,
+        "clicked":clicked,
+        "task_id":task_id,
+        "account_context":true
+    }))
 }
 
 async fn wait_for_new_video(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
+    task_id: &str,
     baseline: &[String],
 ) -> Result<(), String> {
     let (port, target_id) = {
@@ -528,6 +555,10 @@ async fn wait_for_new_video(
         let state = evaluated["result"]["value"].as_str()
             .and_then(|value| serde_json::from_str::<Value>(value).ok())
             .unwrap_or_else(|| json!({}));
+        if video_cancel_requested(browser, account_key, task_id).await? {
+            let _ = click_video_stop(port, &target_id).await;
+            return Err("Muse 视频生成已收到取消请求".to_string());
+        }
         if state["ready"] == true && state["stop"] != true { return Ok(()); }
         if tokio::time::Instant::now() >= deadline {
             return Err("等待 Muse 视频生成超时；未重新提交请求".to_string());
@@ -557,31 +588,70 @@ fn validate_video_request(
 pub(super) async fn generate_video(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
+    task_id: &str,
     prompt: &str,
     duration_seconds: u64,
     aspect_ratio: &str,
 ) -> Result<Value, String> {
     validate_video_request(account_key, prompt, duration_seconds, aspect_ratio)?;
-    let baseline = video_sources(browser, account_key).await?;
-    let message = format!(
-        "Generate a video clip. Create the video itself rather than only describing it. \
-         Preferred duration: {duration_seconds} seconds. Preferred aspect ratio: {aspect_ratio}. \
-         Video prompt: {prompt}"
-    );
-    if let Err(error) = submit_image_prompt(browser, account_key, &message).await {
-        let _ = clear_uploads(browser, account_key).await;
-        return Err(error);
+    if task_id.is_empty() || task_id.len() > 128 {
+        return Err("视频任务 ID 无效".to_string());
     }
-    if let Err(error) = wait_for_new_video(browser, account_key, &baseline).await {
-        let _ = clear_uploads(browser, account_key).await;
-        return Err(error);
+    {
+        let mut slot = browser.lock().await;
+        let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
+        let context = runtime.contexts.get_mut(account_key)
+            .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
+        if context.active_video_task.is_some() {
+            return Err("该账号已有视频生成任务正在执行".to_string());
+        }
+        if context.cancel_video_task.as_deref() == Some(task_id) {
+            context.cancel_video_task = None;
+            return Err("视频任务在提交前已收到取消请求".to_string());
+        }
+        context.active_video_task = Some(task_id.to_string());
     }
-    let prepared = prepare_latest_video(browser, account_key).await;
-    let cleanup = clear_uploads(browser, account_key).await;
-    let mut prepared = prepared?;
-    cleanup?;
-    prepared["generated"] = json!(true);
-    Ok(prepared)
+
+    let result = async {
+        let baseline = video_sources(browser, account_key).await?;
+        let message = format!(
+            "Generate a video clip. Create the video itself rather than only describing it. \
+             Preferred duration: {duration_seconds} seconds. Preferred aspect ratio: {aspect_ratio}. \
+             Video prompt: {prompt}"
+        );
+        if video_cancel_requested(browser, account_key, task_id).await? {
+            return Err("视频任务在提交前已收到取消请求".to_string());
+        }
+        if let Err(error) = submit_image_prompt(browser, account_key, &message).await {
+            let _ = clear_uploads(browser, account_key).await;
+            return Err(error);
+        }
+        if let Err(error) = wait_for_new_video(browser, account_key, task_id, &baseline).await {
+            let _ = clear_uploads(browser, account_key).await;
+            return Err(error);
+        }
+        let prepared = prepare_latest_video(browser, account_key).await;
+        let cleanup = clear_uploads(browser, account_key).await;
+        let mut prepared = prepared?;
+        cleanup?;
+        prepared["generated"] = json!(true);
+        Ok(prepared)
+    }.await;
+
+    {
+        let mut slot = browser.lock().await;
+        if let Some(runtime) = slot.as_mut() {
+            if let Some(context) = runtime.contexts.get_mut(account_key) {
+                if context.active_video_task.as_deref() == Some(task_id) {
+                    context.active_video_task = None;
+                }
+                if context.cancel_video_task.as_deref() == Some(task_id) {
+                    context.cancel_video_task = None;
+                }
+            }
+        }
+    }
+    result
 }
 
 pub(super) async fn prepare_latest_video(
