@@ -461,8 +461,8 @@ mod tests {
     fn accepts_video_sizes_through_native_runtime_limit() {
         assert!(validate_video_size(1).is_ok());
         assert!(validate_video_size(MAX_VIDEO_BYTES).is_ok());
-        assert_eq!(validate_video_size(MAX_VIDEO_BYTES + 1).unwrap_err().status, 413);
-        assert_eq!(validate_video_size(0).unwrap_err().status, 413);
+        assert_eq!(validate_video_size(MAX_VIDEO_BYTES + 1).unwrap_err().status, Some(413));
+        assert_eq!(validate_video_size(0).unwrap_err().status, Some(413));
     }
 
     #[test]
