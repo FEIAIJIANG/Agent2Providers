@@ -128,6 +128,18 @@ fn browser_session() -> Result<()> {
     }
 }
 
+fn validate_video_signature(mime: &str, bytes: &[u8]) -> Result<()> {
+    let valid = match mime {
+        "video/mp4" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+        "video/webm" => bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::http(502, "视频文件头与声明的 MP4/WebM 格式不匹配"));
+    }
+    Ok(())
+}
+
 fn validate_video_chunk(
     chunk: &Value,
     media_id: &str,
@@ -146,6 +158,9 @@ fn validate_video_chunk(
     let length = u64::try_from(decoded.len())
         .map_err(|_| Error::http(502, "Muse 视频分片长度无效"))?;
     let next = offset.saturating_add(length);
+    if offset == 0 {
+        validate_video_signature(mime, &decoded)?;
+    }
     if length == 0
         || length > requested
         || next > total
@@ -365,43 +380,53 @@ mod tests {
     #[test]
     fn validates_video_chunks_and_rejects_metadata_or_payload_mismatch() {
         use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(b"video");
+        let fixture = b"\x00\x00\x00\x18ftypisom";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(fixture);
         let valid = json!({
             "media_id":"media-1",
             "mime":"video/mp4",
             "offset":0,
-            "next_offset":5,
-            "length":5,
-            "total_size":5,
+            "next_offset":12,
+            "length":12,
+            "total_size":12,
             "done":true,
             "data":encoded
         });
-        let (data, next) = validate_video_chunk(&valid, "media-1", "video/mp4", 0, 5, 5)
+        let (data, next) = validate_video_chunk(&valid, "media-1", "video/mp4", 0, 12, 12)
             .expect("valid video chunk");
         assert_eq!(data, encoded);
-        assert_eq!(next, 5);
+        assert_eq!(next, 12);
 
         let mut wrong_offset = valid.clone();
         wrong_offset["offset"] = json!(1);
-        assert!(validate_video_chunk(&wrong_offset, "media-1", "video/mp4", 0, 5, 5).is_err());
+        assert!(validate_video_chunk(&wrong_offset, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         let mut wrong_mime = valid.clone();
         wrong_mime["mime"] = json!("video/webm");
-        assert!(validate_video_chunk(&wrong_mime, "media-1", "video/mp4", 0, 5, 5).is_err());
+        assert!(validate_video_chunk(&wrong_mime, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         let mut wrong_total = valid.clone();
         wrong_total["total_size"] = json!(6);
-        assert!(validate_video_chunk(&wrong_total, "media-1", "video/mp4", 0, 5, 5).is_err());
+        assert!(validate_video_chunk(&wrong_total, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         let mut wrong_length = valid.clone();
         wrong_length["length"] = json!(4);
-        assert!(validate_video_chunk(&wrong_length, "media-1", "video/mp4", 0, 5, 5).is_err());
+        assert!(validate_video_chunk(&wrong_length, "media-1", "video/mp4", 0, 12, 12).is_err());
 
         let mut wrong_data = valid.clone();
         wrong_data["data"] = json!("not-base64!");
-        assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 5, 5).is_err());
+        assert!(validate_video_chunk(&wrong_data, "media-1", "video/mp4", 0, 12, 12).is_err());
 
-        assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 4, 5).is_err());
+        assert!(validate_video_chunk(&valid, "media-1", "video/mp4", 0, 11, 12).is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_video_file_signatures() {
+        assert!(validate_video_signature("video/mp4", b"\\x00\\x00\\x00\\x18ftypisom").is_ok());
+        assert!(validate_video_signature("video/webm", &[0x1A, 0x45, 0xDF, 0xA3, 0x00]).is_ok());
+        assert!(validate_video_signature("video/mp4", b"not a video file").is_err());
+        assert!(validate_video_signature("video/webm", b"\\x00\\x00\\x00\\x18ftypisom").is_err());
+        assert!(validate_video_signature("video/unknown", b"anything").is_err());
     }
 
     #[test]
