@@ -422,10 +422,10 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_video_file_signatures() {
-        assert!(validate_video_signature("video/mp4", b"\\x00\\x00\\x00\\x18ftypisom").is_ok());
+        assert!(validate_video_signature("video/mp4", b"\x00\x00\x00\x18ftypisom").is_ok());
         assert!(validate_video_signature("video/webm", &[0x1A, 0x45, 0xDF, 0xA3, 0x00]).is_ok());
         assert!(validate_video_signature("video/mp4", b"not a video file").is_err());
-        assert!(validate_video_signature("video/webm", b"\\x00\\x00\\x00\\x18ftypisom").is_err());
+        assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
     }
 
