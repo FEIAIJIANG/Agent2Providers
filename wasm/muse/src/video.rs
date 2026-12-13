@@ -105,6 +105,30 @@ fn canceled(task_id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Ask the isolated Muse Runtime to stop the current generation for this account.
+/// The durable task must already be in cancel_pending state; otherwise no browser action runs.
+pub fn cancel_active(params: &Value) -> Result<Value> {
+    let task_id = params["payload"]["task_id"].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Error::http(400, "视频任务 ID 无效"))?;
+    let task = get_task(task_id)?;
+    if task["cancel_requested"] != true || task["status"] != "cancel_pending" {
+        return Err(Error::http(409, "视频任务当前没有待确认的取消请求"));
+    }
+    let result = sdk::native_call(BROWSER_HELPER, "media.cancel_video_generation", json!({
+        "account_key":ACCOUNT_KEY
+    }))?;
+    if result["clicked"] != true {
+        return Err(Error::http(409, "Muse 页面没有可用的停止控件；任务仍保持取消待确认状态"));
+    }
+    Ok(json!({
+        "task_id":task_id,
+        "status":"cancel_pending",
+        "stop_clicked":true,
+        "message":"已向当前账号的 Muse 生成页面发送停止操作；任务将在工作器确认停止后进入终态"
+    }))
+}
+
 fn browser_session() -> Result<()> {
     let record = account_record()?;
     let cookies = &record["secret"]["cookies"];
