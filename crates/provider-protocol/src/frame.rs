@@ -363,6 +363,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     fn reader(bytes: &[u8]) -> BufReader<&[u8]> {
         // 小容量强制真实的分块读取路径（每块不足一整行）。
@@ -392,14 +393,31 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// 核心回归测试：对端持续发不换行的字节时，必须在到达上限时立即以
-    /// `InvalidData` 失败，而不是无界累积（原 `read_until` 实现会一直读到 EOF）。
+    /// 核心回归测试：写端保持打开且不发送换行时，读取必须在达到上限时立即失败。
+    /// 这能区分真正的有界读取与「读到 EOF 后才发现超限」的实现。
     #[tokio::test]
     async fn read_frame_is_bounded_when_peer_never_sends_newline() {
-        let payload = vec![b'x'; 4096]; // 远超测试上限，且没有任何换行
-        let mut input = reader(&payload);
-        let error = read_frame_with_limit(&mut input, 64)
-            .await
+        let (mut writer, stream) = tokio::io::duplex(1024);
+        let writer_task = tokio::spawn(async move {
+            writer
+                .write_all(&vec![b'x'; 512])
+                .await
+                .expect("peer should write oversized unterminated input");
+            // 保持写端打开：read_frame 不能依赖 EOF 才返回。
+            std::future::pending::<()>().await;
+        });
+        let mut input = BufReader::with_capacity(4, stream);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_with_limit(&mut input, 64),
+        )
+        .await;
+        // 无论断言成功还是超时，都先关闭写端，避免测试遗留后台任务。
+        writer_task.abort();
+        let _ = writer_task.await;
+
+        let error = result
+            .expect("oversized unterminated frame must fail before peer closes")
             .expect_err("unterminated oversized line must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("64"), "error should name the enforced limit");
