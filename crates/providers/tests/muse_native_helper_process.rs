@@ -123,6 +123,13 @@ async fn exercise_helper_process(instance: usize) {
     let rejected = receive(&mut stdout, 4).await;
     assert!(rejected.error.is_some(), "arbitrary CDP operations must be rejected");
 
+    // A rejected helper operation must not poison the process-level RPC loop.
+    // The protocol ping is provider-independent and should still receive a reply.
+    send(&mut stdin, 5, proto::methods::gateway::PING, json!({})).await;
+    let ping = receive(&mut stdout, 5).await;
+    assert!(ping.error.is_none(), "helper must remain responsive after a rejected operation");
+    assert_eq!(ping.result, Some(Value::Null));
+
     drop(stdin);
     let status = timeout(Duration::from_secs(10), child.wait())
         .await
