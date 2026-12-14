@@ -227,10 +227,39 @@ async fn exercise_helper_process(instance: usize) {
         );
     }
 
+    // Cancellation and image operations share the same trusted account boundary.
+    let invalid_followup_calls = [
+        ("media.cancel_video_generation", json!({"host_account_id":" account-1","task_id":"task-1"})),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":" task-1"})),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\\n1"})),
+        ("media.generate_image", json!({"host_account_id":"account/1","prompt":"hello"})),
+    ];
+    for (index, (operation, payload)) in invalid_followup_calls.into_iter().enumerate() {
+        let request_id = 20 + index as i64;
+        send(
+            &mut stdin,
+            request_id,
+            "native.call",
+            json!({
+                "provider":"muse-runtime",
+                "caller":"muse",
+                "helper":"muse.browser.v1",
+                "operation":operation,
+                "payload":payload
+            }),
+        )
+        .await;
+        let response = receive(&mut stdout, request_id).await;
+        assert!(
+            response.error.is_some(),
+            "invalid {operation} payload case {index} must be rejected"
+        );
+    }
+
     // Rejected CDP and malformed media calls must not poison the process-level RPC loop.
     // The protocol ping is provider-independent and should still receive a reply.
-    send(&mut stdin, 12, proto::methods::gateway::PING, json!({})).await;
-    let ping = receive(&mut stdout, 12).await;
+    send(&mut stdin, 30, proto::methods::gateway::PING, json!({})).await;
+    let ping = receive(&mut stdout, 30).await;
     assert!(ping.error.is_none(), "helper must remain responsive after a rejected operation");
     assert_eq!(ping.result, Some(Value::Null));
 
