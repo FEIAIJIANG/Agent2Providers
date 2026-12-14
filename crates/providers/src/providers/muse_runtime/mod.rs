@@ -1176,14 +1176,16 @@ mod tests {
 
     #[test]
     fn media_boundary_rejects_malformed_account_and_video_task_ids() {
-        for account in ["", " account-1", "account-1 ", "account/1", "account\\n1", "a".repeat(129).as_str()] {
+        for account in ["", " account-1", "account-1 ", "account/1", "account\\n1"] {
             assert!(!valid_account_key(account), "invalid account key must be rejected");
         }
+        assert!(!valid_account_key(&"a".repeat(129)));
         assert!(valid_account_key("account-1_2"));
 
-        for task in ["", " task-1", "task-1 ", "task\\n1", "task\\0id", "a".repeat(129).as_str()] {
+        for task in ["", " task-1", "task-1 ", "task\\n1", "task\\0id"] {
             assert!(!valid_video_task_id(task), "invalid video task id must be rejected");
         }
+        assert!(!valid_video_task_id(&"a".repeat(129)));
         assert!(valid_video_task_id("task-1_2"));
     }
 
