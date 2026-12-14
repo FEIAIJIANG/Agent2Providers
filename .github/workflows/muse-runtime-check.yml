@@ -3,21 +3,8 @@ name: Muse native runtime helper check
 on:
   push:
     branches: [feat/muse-native-provider]
-    paths:
-      - "crates/providers/**"
-      - "crates/provider-sdk/**"
-      - "crates/provider-protocol/**"
-      - "pack.json"
-      - "wasm/muse/**"
-      - ".github/workflows/muse-runtime-check.yml"
   pull_request:
-    paths:
-      - "crates/providers/**"
-      - "crates/provider-sdk/**"
-      - "crates/provider-protocol/**"
-      - "pack.json"
-      - "wasm/muse/**"
-      - ".github/workflows/muse-runtime-check.yml"
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -25,11 +12,17 @@ permissions:
 
 jobs:
   helper:
-    runs-on: ubuntu-latest
+    name: Native helper acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Diagnose headless Chrome startup
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           echo "uid=$(id -u)"
@@ -68,9 +61,15 @@ jobs:
           sleep 0.2
           rm -rf "$profile" || true
           exit 1
-      - name: Test Muse native helper and real Chromium isolation
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test Muse runtime and account isolation
+        if: runner.os == 'Linux'
         env:
           MUSE_REQUIRE_CHROMIUM_TEST: "1"
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
+      - name: Test Muse runtime without host-installed Chromium requirement
+        if: runner.os == 'Windows'
         run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
       - name: Verify isolated native helper process protocol lifecycle
         run: cargo test -p agent2api-providers --no-default-features --features muse-runtime --test muse_native_helper_process -- --nocapture
