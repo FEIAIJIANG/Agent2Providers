@@ -22,6 +22,16 @@ fn validate_request(prompt: &str, duration: u64, aspect: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_idempotency_key(value: Option<&Value>) -> Result<Option<&str>> {
+    match value {
+        None => Ok(None),
+        Some(value) => value.as_str()
+            .filter(|key| !key.is_empty() && *key == key.trim() && key.len() <= 256)
+            .map(Some)
+            .ok_or_else(|| Error::http(400, "视频任务幂等键无效")),
+    }
+}
+
 fn account_record() -> Result<Value> {
     let record = sdk::account()?;
     if record["provider"].as_str() != Some("muse") || sdk::account_disabled(&record) {
@@ -49,12 +59,7 @@ pub fn create(params: &Value) -> Result<Value> {
     validate_request(prompt, duration, aspect)?;
     let _lock = sdk::AccountLock::acquire()?;
     let _record = account_record()?;
-    let idempotency_key = match params["payload"].get("idempotency_key") {
-        None => None,
-        Some(value) => Some(value.as_str()
-            .filter(|value| !value.is_empty() && value.len() <= 256)
-            .ok_or_else(|| Error::http(400, "视频任务幂等键无效"))?),
-    };
+    let idempotency_key = validate_idempotency_key(params["payload"].get("idempotency_key"))?;
     let mut payload = json!({
         "media_kind":"video",
         "request":{
@@ -508,6 +513,21 @@ mod tests {
         assert!(validate_video_signature("video/mp4", b"1234ftyp").is_err());
         assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
+    }
+
+    #[test]
+    fn idempotency_key_must_be_nonempty_trimmed_text_within_limit() {
+        assert_eq!(validate_idempotency_key(None).unwrap(), None);
+        assert_eq!(
+            validate_idempotency_key(Some(&json!("client-request-1"))).unwrap(),
+            Some("client-request-1")
+        );
+        assert!(validate_idempotency_key(Some(&json!(""))).is_err());
+        assert!(validate_idempotency_key(Some(&json!("   "))).is_err());
+        assert!(validate_idempotency_key(Some(&json!(" client-request-1"))).is_err());
+        assert!(validate_idempotency_key(Some(&json!("client-request-1 "))).is_err());
+        assert!(validate_idempotency_key(Some(&json!("x".repeat(257)))).is_err());
+        assert!(validate_idempotency_key(Some(&json!(123))).is_err());
     }
 
     #[test]
