@@ -83,9 +83,38 @@ async fn exercise_helper_process(instance: usize) {
     assert!(helpers.error.is_none(), "helper discovery must succeed");
     let helpers = helpers.result.expect("helper discovery result");
     assert_eq!(helpers[0]["id"], "muse.browser.v1");
-    assert!(helpers[0]["operations"].as_array().is_some_and(|ops| {
-        ops.iter().any(|operation| operation == "runtime.check")
-    }));
+    let operations = helpers[0]["operations"].as_array().expect("helper operations must be an array");
+    for required in [
+        "runtime.check",
+        "runtime.status",
+        "browser.start",
+        "browser.stop",
+        "context.ensure",
+        "context.dispose",
+        "context.set_cookies",
+        "session.verify",
+        "context.get_cookies",
+        "chat.send",
+        "media.generate_image",
+        "media.generate_video",
+        "media.cancel_video_generation",
+        "media.prepare_latest_image",
+        "media.read_chunk",
+        "media.clear",
+        "media.upload_begin",
+        "media.upload_chunk",
+        "media.upload_attach",
+        "media.clear_uploads",
+    ] {
+        assert!(
+            operations.iter().any(|operation| operation == required),
+            "real helper process must advertise {required}"
+        );
+    }
+    assert!(
+        !operations.iter().any(|operation| operation == "cdp.send"),
+        "raw CDP must never be exposed through the helper allowlist"
+    );
 
     send(
         &mut stdin,
@@ -123,10 +152,29 @@ async fn exercise_helper_process(instance: usize) {
     let rejected = receive(&mut stdout, 4).await;
     assert!(rejected.error.is_some(), "arbitrary CDP operations must be rejected");
 
-    // A rejected helper operation must not poison the process-level RPC loop.
+    send(
+        &mut stdin,
+        5,
+        "native.call",
+        json!({
+            "provider":"muse-runtime",
+            "caller":"muse",
+            "helper":"muse.browser.v1",
+            "operation":"media.generate_video",
+            "payload":{}
+        }),
+    )
+    .await;
+    let malformed_media = receive(&mut stdout, 5).await;
+    assert!(
+        malformed_media.error.is_some(),
+        "video generation must reject a missing host account, task id, prompt and bounds"
+    );
+
+    // Rejected CDP and malformed media calls must not poison the process-level RPC loop.
     // The protocol ping is provider-independent and should still receive a reply.
-    send(&mut stdin, 5, proto::methods::gateway::PING, json!({})).await;
-    let ping = receive(&mut stdout, 5).await;
+    send(&mut stdin, 6, proto::methods::gateway::PING, json!({})).await;
+    let ping = receive(&mut stdout, 6).await;
     assert!(ping.error.is_none(), "helper must remain responsive after a rejected operation");
     assert_eq!(ping.result, Some(Value::Null));
 
