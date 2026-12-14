@@ -22,6 +22,11 @@ fn validate_request(prompt: &str, duration: u64, aspect: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_task_id(value: Option<&Value>) -> Option<&str> {
+    let value = value?.as_str()?;
+    (!value.is_empty() && value == value.trim() && value.len() <= 128).then_some(value)
+}
+
 fn validate_idempotency_key(value: Option<&Value>) -> Result<Option<&str>> {
     match value {
         None => Ok(None),
@@ -113,8 +118,7 @@ fn canceled(task_id: &str) -> Result<bool> {
 /// Ask the isolated Muse Runtime to stop the current generation for this account.
 /// The durable task must already be in cancel_pending state; otherwise no browser action runs.
 pub fn cancel_active(params: &Value) -> Result<Value> {
-    let task_id = params["payload"]["task_id"].as_str()
-        .filter(|value| !value.is_empty() && value.len() <= 128)
+    let task_id = validate_task_id(params["payload"].get("task_id"))
         .ok_or_else(|| Error::http(400, "视频任务 ID 无效"))?;
     let task = get_task(task_id)?;
     if task["cancel_requested"] != true || task["status"] != "cancel_pending" {
@@ -302,9 +306,8 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
 }
 
 fn process_task(task: &Value) -> Result<bool> {
-    let task_id = task["task_id"].as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::http(502, "视频任务缺少宿主任务 ID"))?;
+    let task_id = validate_task_id(task.get("task_id"))
+        .ok_or_else(|| Error::http(502, "视频任务缺少有效的宿主任务 ID"))?;
     // Tasks with a persisted upstream ID belong to a provider poller, not this
     // local Chromium worker. Never replace upstream polling with a failed state.
     if task["upstream_task_id"].as_str().is_some() { return Ok(true); }
@@ -513,6 +516,20 @@ mod tests {
         assert!(validate_video_signature("video/mp4", b"1234ftyp").is_err());
         assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
+    }
+
+    #[test]
+    fn task_ids_must_be_nonempty_trimmed_text_within_limit() {
+        assert_eq!(validate_task_id(Some(&json!("host-task-1"))), Some("host-task-1"));
+        assert_eq!(validate_task_id(None), None);
+        assert_eq!(validate_task_id(Some(&json!(null))), None);
+        assert_eq!(validate_task_id(Some(&json!(42))), None);
+        assert_eq!(validate_task_id(Some(&json!(""))), None);
+        assert_eq!(validate_task_id(Some(&json!("   "))), None);
+        assert_eq!(validate_task_id(Some(&json!(" host-task-1"))), None);
+        assert_eq!(validate_task_id(Some(&json!("host-task-1 "))), None);
+        assert_eq!(validate_task_id(Some(&json!("x".repeat(129)))), None);
+        assert_eq!(validate_task_id(Some(&json!("x".repeat(128)))).map(str::len), Some(128));
     }
 
     #[test]
