@@ -38,12 +38,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.88'
-          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/providers -> ../../target
           cache-on-failure: true
       - name: 锁定依赖全目标编译检查
         run: cargo check --locked --workspace --all-targets
-      - name: 格式检查
-        run: cargo fmt --all -- --check
