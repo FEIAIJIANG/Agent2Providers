@@ -62,6 +62,9 @@ fn metadata() -> Value {
             "kind": "video",
             "output_modalities": ["video"],
             "supports_video_generation": true
+            // Deliberately no supports_video_task_submission or
+            // supports_video_task_polling: Muse uses its account-scoped
+            // browser worker and does not expose a durable upstream job ID.
         }]
     })
 }
@@ -750,6 +753,14 @@ mod tests {
         assert!(prompt.contains("natural"));
         assert!(image_prompt_from_body(&json!({"prompt":"test","n":2})).is_err());
         assert!(image_prompt_from_body(&json!({"prompt":"test","background":"transparent"})).is_err());
+    }
+
+    #[test]
+    fn muse_video_does_not_opt_into_generic_submit_or_poll_workers() {
+        let model = metadata()["default_models"][1].clone();
+        assert_eq!(model["supports_video_generation"], true);
+        assert_ne!(model["supports_video_task_submission"], true);
+        assert_ne!(model["supports_video_task_polling"], true);
     }
 
     #[test]
