@@ -67,6 +67,24 @@ struct BrowserContext {
     cancel_video_task: Option<String>,
 }
 
+/// 单次 CDP WebSocket 发送的上限。
+///
+/// 发送阶段是唯一会让整个 Runtime 永久卡住的地方：对端不读、网络栈不 flush 时
+/// `SinkExt::send` 可以无限等待。所有发送都必须走这个上限，超时即失败。
+const CDP_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// 关闭 CDP WebSocket 的上限。
+///
+/// `SinkExt::close` 同样可能永远等不到对端。关闭只是**尽力而为**：超时就直接丢弃
+/// socket，让底层 TCP 连接随 drop 释放，不能让它阻塞 Runtime 关闭流程。
+const CDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 等待 Runtime Mutex 的上限。
+///
+/// 需要大于一次 `verify_session` 的总期限（20 秒），否则正常的会话校验期间
+/// 并发的 status/stop 会被误判成"锁卡死"。超时只返回错误，**不碰槽位**。
+const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// `verify_session` 的总期限：覆盖其中的 HTTP、连接、发送、接收与关闭。
+const VERIFY_SESSION_BUDGET: Duration = Duration::from_secs(20);
+
 /// CDP `Browser.close` 的往返宽限（本机回环，正常在毫秒级）。
 const CDP_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// 进程退出宽限：`Browser.close` 之后 Chromium 需要时间回收渲染/GPU 子进程。
@@ -426,15 +444,18 @@ fn runtime_report() -> Value {
     })
 }
 
-async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Value {
-    let mut slot = browser.lock().await;
+async fn runtime_status(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+) -> Result<Value, String> {
+    let mut slot = lock_runtime(browser).await?;
     let Some(runtime) = slot.as_mut() else {
-        return json!({"running":false,"context_count":0,"account_context":false,
-            "account_proxy_configured":false,"pending_uploads":0,"media_active":false,"video_generation_active":false});
+        return Ok(json!({"running":false,"context_count":0,"account_context":false,
+            "account_proxy_configured":false,"pending_uploads":0,"media_active":false,"video_generation_active":false}));
     };
     let running = runtime.is_running().await;
     let context = runtime.contexts.get(account_key);
-    json!({
+    Ok(json!({
         "running":running,
         "context_count":runtime.contexts.len(),
         "account_context":context.is_some(),
@@ -443,7 +464,7 @@ async fn runtime_status(browser: &Mutex<Option<BrowserRuntime>>, account_key: &s
         "pending_uploads":context.map(|item| item.uploads.len()).unwrap_or(0),
         "media_active":context.is_some_and(|item| item.media.is_some() || item.active_video_task.is_some()),
         "video_generation_active":context.is_some_and(|item| item.active_video_task.is_some())
-    })
+    }))
 }
 
 fn new_profile_dir() -> Result<PathBuf, String> {
@@ -455,7 +476,7 @@ fn new_profile_dir() -> Result<PathBuf, String> {
 }
 
 async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value, String> {
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     if let Some(existing) = slot.as_mut() {
         if existing.is_running().await {
             return Ok(json!({ "running": true, "reused": true }));
@@ -586,6 +607,89 @@ fn proxy_server_from_host(
     Ok(Some(format!("{protocol}://{host}:{port}")))
 }
 
+/// 有界地获取 Runtime 锁。
+///
+/// 超时返回**错误**而不是构造一个空槽位：空槽位会被上层读成"没有浏览器在跑"，
+/// 那等于假报 Runtime 已停止，还会让调用方以为 profile 可以删。
+async fn lock_bounded<'a, T>(
+    mutex: &'a Mutex<T>,
+    limit: Duration,
+) -> Result<tokio::sync::MutexGuard<'a, T>, String> {
+    match tokio::time::timeout(limit, mutex.lock()).await {
+        Ok(guard) => Ok(guard),
+        Err(_) => Err(format!(
+            "等待 Chromium Runtime 锁超时（{}ms）；Runtime 句柄与 profile 保持不变，请稍后重试",
+            limit.as_millis()
+        )),
+    }
+}
+
+/// 生产路径统一使用的 Runtime 锁等待期限。
+async fn lock_runtime<'a>(
+    browser: &'a Mutex<Option<BrowserRuntime>>,
+) -> Result<tokio::sync::MutexGuard<'a, Option<BrowserRuntime>>, String> {
+    lock_bounded(browser, RUNTIME_LOCK_TIMEOUT).await
+}
+
+/// 有界发送一条 CDP 消息。
+///
+/// 超时后调用方必须丢弃 socket（返回 `Err` 即让它在栈上 drop）。这里不假装
+/// "发送成功但响应丢了"：发送超时意味着无法确认 Chromium 是否收到命令，
+/// 后续判断必须按失败处理。
+async fn send_cdp_message<S>(
+    socket: &mut S,
+    command: &Value,
+    limit: Duration,
+) -> Result<(), String>
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(limit, socket.send(Message::Text(command.to_string().into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("发送 CDP 命令失败: {error}")),
+        Err(_) => Err(format!(
+            "发送 CDP 命令超时（{}ms），已放弃该连接",
+            limit.as_millis()
+        )),
+    }
+}
+
+/// 尽力关闭 CDP WebSocket，**绝不**无限等待。
+///
+/// 返回值只用于测试与诊断；调用方无论成功与否都应继续，socket 会在作用域结束时
+/// 被丢弃并释放底层连接。
+async fn close_cdp_socket<S>(socket: &mut S, limit: Duration) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    matches!(
+        tokio::time::timeout(limit, socket.close()).await,
+        Ok(Ok(()))
+    )
+}
+
+/// 发送失败时先尽力关闭再上抛，确保不会留下一个"半开"的 WebSocket。
+async fn send_or_close<S>(
+    socket: &mut S,
+    command: &Value,
+    send_limit: Duration,
+    close_limit: Duration,
+) -> Result<(), String>
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match send_cdp_message(socket, command, send_limit).await {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            let _ = close_cdp_socket(socket, close_limit).await;
+            Err(message)
+        }
+    }
+}
+
 async fn cdp_command(port: u16, method: &str, params: Value) -> Result<Value, String> {
     cdp_command_inner(port, method, params, None).await
 }
@@ -610,8 +714,7 @@ async fn cdp_command_inner(
         .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
     let mut command = json!({"id":1,"method":method,"params":params});
     if let Some(session_id) = session_id { command["sessionId"] = json!(session_id); }
-    socket.send(Message::Text(command.to_string().into()))
-        .await.map_err(|_| "发送 CDP 命令失败".to_string())?;
+    send_or_close(&mut socket, &command, CDP_SEND_TIMEOUT, CDP_CLOSE_TIMEOUT).await?;
     let response = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -621,7 +724,7 @@ async fn cdp_command_inner(
         }
         Err("CDP 通道提前关闭".to_string())
     }).await.map_err(|_| "等待 CDP 响应超时".to_string())??;
-    let _ = socket.close(None).await;
+    let _ = close_cdp_socket(&mut socket, CDP_CLOSE_TIMEOUT).await;
     if !response["error"].is_null() { return Err("Chromium 拒绝了 CDP 命令".to_string()); }
     Ok(response["result"].clone())
 }
@@ -643,9 +746,13 @@ async fn cdp_command_for_target(
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
         .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
         .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
-    socket.send(Message::Text(json!({"id":1,"method":"Target.attachToTarget",
-        "params":{"targetId":target_id,"flatten":true}}).to_string().into()))
-        .await.map_err(|_| "附加 Muse 页面失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":1,"method":"Target.attachToTarget",
+            "params":{"targetId":target_id,"flatten":true}}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("附加 Muse 页面失败: {message}"))?;
     let attached = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -658,8 +765,12 @@ async fn cdp_command_for_target(
     if !attached["error"].is_null() { return Err("Chromium 拒绝附加 Muse 页面".to_string()); }
     let session_id = attached["result"]["sessionId"].as_str()
         .ok_or_else(|| "Chromium 未返回 Muse 页面会话".to_string())?;
-    socket.send(Message::Text(json!({"id":2,"sessionId":session_id,"method":method,"params":params})
-        .to_string().into())).await.map_err(|_| "发送 Muse 页面命令失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":2,"sessionId":session_id,"method":method,"params":params}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("发送 Muse 页面命令失败: {message}"))?;
     let response = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -669,7 +780,7 @@ async fn cdp_command_for_target(
         }
         Err("CDP 通道提前关闭".to_string())
     }).await.map_err(|_| "等待 Muse 页面响应超时".to_string())??;
-    let _ = socket.close(None).await;
+    let _ = close_cdp_socket(&mut socket, CDP_CLOSE_TIMEOUT).await;
     if !response["error"].is_null() { return Err("Chromium 拒绝了 Muse 页面命令".to_string()); }
     Ok(response["result"].clone())
 }
@@ -693,10 +804,13 @@ async fn cdp_set_file_input(
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), connect_async(endpoint))
         .await.map_err(|_| "连接 Chromium CDP 超时".to_string())?
         .map_err(|_| "无法建立 Chromium CDP 通道".to_string())?;
-    socket.send(Message::Text(json!({
-        "id":1,"method":"Target.attachToTarget",
-        "params":{"targetId":target_id,"flatten":true}
-    }).to_string().into())).await.map_err(|_| "附加 Muse 页面失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":1,"method":"Target.attachToTarget",
+            "params":{"targetId":target_id,"flatten":true}}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("附加 Muse 页面失败: {message}"))?;
     let attached = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -710,8 +824,12 @@ async fn cdp_set_file_input(
     let session_id = attached["result"]["sessionId"].as_str()
         .ok_or_else(|| "Chromium 未返回 Muse 页面会话".to_string())?.to_string();
 
-    socket.send(Message::Text(json!({"id":2,"sessionId":session_id,"method":"DOM.enable","params":{}})
-        .to_string().into())).await.map_err(|_| "启用 Muse DOM 域失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":2,"sessionId":session_id,"method":"DOM.enable","params":{}}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("启用 Muse DOM 域失败: {message}"))?;
     let enabled = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -743,10 +861,13 @@ async fn cdp_set_file_input(
         }
         return null;
     })()"#;
-    socket.send(Message::Text(json!({
-        "id":3,"sessionId":session_id,"method":"Runtime.evaluate",
-        "params":{"expression":FIND_INPUT,"returnByValue":false}
-    }).to_string().into())).await.map_err(|_| "查找 Muse 上传控件失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":3,"sessionId":session_id,"method":"Runtime.evaluate",
+            "params":{"expression":FIND_INPUT,"returnByValue":false}}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("查找 Muse 上传控件失败: {message}"))?;
     let evaluated = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -760,10 +881,13 @@ async fn cdp_set_file_input(
     let object_id = evaluated["result"]["result"]["objectId"].as_str()
         .ok_or_else(|| "Muse 页面找不到参考素材上传控件".to_string())?;
 
-    socket.send(Message::Text(json!({
-        "id":4,"sessionId":session_id,"method":"DOM.setFileInputFiles",
-        "params":{"files":[path.to_string_lossy()],"objectId":object_id}
-    }).to_string().into())).await.map_err(|_| "设置 Muse 参考素材失败".to_string())?;
+    send_or_close(
+        &mut socket,
+        &json!({"id":4,"sessionId":session_id,"method":"DOM.setFileInputFiles",
+            "params":{"files":[path.to_string_lossy()],"objectId":object_id}}),
+        CDP_SEND_TIMEOUT,
+        CDP_CLOSE_TIMEOUT,
+    ).await.map_err(|message| format!("设置 Muse 参考素材失败: {message}"))?;
     let set = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message.map_err(|_| "读取 CDP 响应失败".to_string())? {
@@ -773,7 +897,7 @@ async fn cdp_set_file_input(
         }
         Err("CDP 通道提前关闭".to_string())
     }).await.map_err(|_| "等待文件选择完成超时".to_string())??;
-    let _ = socket.close(None).await;
+    let _ = close_cdp_socket(&mut socket, CDP_CLOSE_TIMEOUT).await;
     if !set["error"].is_null() { return Err("Chromium 未能设置 Muse 参考素材文件".to_string()); }
     Ok(())
 }
@@ -784,7 +908,7 @@ async fn ensure_context(
     proxy_server: Option<String>,
 ) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     if let Some(existing) = runtime.contexts.get(account_key) {
@@ -864,7 +988,7 @@ async fn set_context_cookies(
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let cookies = validate_cookie_map(cookie_value, expires)?;
     let count = cookies.len();
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let context_id = runtime.contexts.get(account_key)
@@ -886,7 +1010,7 @@ async fn get_context_cookies(
     account_key: &str,
 ) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let context_id = runtime.contexts.get(account_key)
@@ -922,96 +1046,166 @@ async fn get_context_cookies(
     Ok(json!({ "cookies": cookies, "expires": expires }))
 }
 
+/// 会话校验使用的 CDP 通道。
+///
+/// 抽成 trait 是为了让"发送卡住"能在单元测试里确定性复现：真实通道是
+/// [`LiveSessionCdp`]，测试可以注入一个永不返回的实现，验证总期限真的生效。
+trait SessionCdp {
+    fn command<'a>(
+        &'a self,
+        port: u16,
+        target_id: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> SendFuture<'a, Value>;
+}
+
+struct LiveSessionCdp;
+
+impl SessionCdp for LiveSessionCdp {
+    fn command<'a>(
+        &'a self,
+        port: u16,
+        target_id: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> SendFuture<'a, Value> {
+        Box::pin(async move { cdp_command_for_target(port, target_id, method, params).await })
+    }
+}
+
+fn session_indeterminate(connecting: bool) -> Value {
+    json!({
+        "status":"indeterminate",
+        "authenticated":false,
+        "pageReady":false,
+        "connecting":connecting
+    })
+}
+
 async fn verify_session(
     browser: &Mutex<Option<BrowserRuntime>>,
     account_key: &str,
 ) -> Result<Value, String> {
+    verify_session_with(browser, account_key, &LiveSessionCdp, VERIFY_SESSION_BUDGET).await
+}
+
+/// 会话校验的实际实现。
+///
+/// `deadline` 从**进入函数**就开始计时，并且包住锁等待、HTTP、连接、发送、
+/// 接收与关闭：只给外层循环设期限，内层一个卡住的 `send` 仍然能让它永久挂起。
+async fn verify_session_with<C: SessionCdp + ?Sized>(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    account_key: &str,
+    cdp: &C,
+    budget: Duration,
+) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
-    let mut slot = browser.lock().await;
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut slot = match tokio::time::timeout_at(deadline, browser.lock()).await {
+        Ok(guard) => guard,
+        Err(_) => return Ok(session_indeterminate(false)),
+    };
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let port = runtime.port;
     let context = runtime.contexts.get_mut(account_key)
         .ok_or_else(|| "请先创建账号 BrowserContext 并注入 Cookie".to_string())?;
+    verify_context_session(port, context, cdp, deadline).await
+}
 
-    let target_id = match &context.target_id {
-        Some(target) => target.clone(),
-        None => {
-            let created = cdp_command(port, "Target.createTarget", json!({
-                "url": "https://muse.ai/thread/new",
-                "browserContextId": context.id,
-                "background": false
-            })).await?;
-            let target = created["targetId"].as_str()
-                .ok_or_else(|| "Chromium 未创建 Muse 页面".to_string())?.to_string();
-            context.target_id = Some(target.clone());
-            target
-        }
-    };
-    cdp_command_for_target(port, &target_id, "Page.enable", json!({})).await?;
-    cdp_command_for_target(port, &target_id, "Runtime.enable", json!({})).await?;
-    cdp_command_for_target(port, &target_id, "Page.navigate", json!({
-        "url": "https://muse.ai/thread/new"
-    })).await?;
-
-    const INSPECT: &str = r#"(() => {
-        const body = (document.body?.innerText || '').toLowerCase();
-        const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
-        const hydrated = !hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated';
-        const composer = document.querySelector('textarea');
-        const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
-        const loginForm = !!document.querySelector('input[type="email"],input[name*="email" i],form[action*="login" i]');
-        const loginAction = [...document.querySelectorAll('a,button,[role="button"]')].some(e =>
-            visible(e) && /^(log in|sign in|登录|use another account)$/.test(
-                (e.getAttribute('aria-label') || e.innerText || e.textContent || '').trim().toLowerCase()));
-        const login = !composer && (loginForm || loginAction || body.includes('create an account'));
-        const connecting = body.includes('connecting...');
-        const ready = document.readyState === 'complete' && !!composer && !composer.disabled && hydrated && !connecting;
-        return JSON.stringify({ready, login, connecting, hasComposer: !!composer, hydrated});
-    })()"#;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let evaluated = match cdp_command_for_target(port, &target_id, "Runtime.evaluate", json!({
-            "expression": INSPECT,
-            "returnByValue": true,
-            "awaitPromise": true
-        })).await {
-            Ok(value) => value,
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                continue;
+/// 只负责"在一个已存在的 BrowserContext 上验证会话"。
+///
+/// 与锁和 Runtime 解耦，测试因此可以直接构造 [`BrowserContext`] 和假 CDP 通道，
+/// 不需要启动真实 Chromium。`deadline` 是绝对时刻，内部所有网络操作都受它约束。
+async fn verify_context_session<C: SessionCdp + ?Sized>(
+    port: u16,
+    context: &mut BrowserContext,
+    cdp: &C,
+    deadline: tokio::time::Instant,
+) -> Result<Value, String> {
+    let outcome = tokio::time::timeout_at(deadline, async {
+        let target_id = match &context.target_id {
+            Some(target) => target.clone(),
+            None => {
+                let created = cdp_command(port, "Target.createTarget", json!({
+                    "url": "https://muse.ai/thread/new",
+                    "browserContextId": context.id,
+                    "background": false
+                })).await?;
+                let target = created["targetId"].as_str()
+                    .ok_or_else(|| "Chromium 未创建 Muse 页面".to_string())?.to_string();
+                context.target_id = Some(target.clone());
+                target
             }
-            Err(_) => return Ok(json!({
-                "status":"indeterminate",
-                "authenticated":false,
-                "pageReady":false,
-                "connecting":false
-            })),
         };
-        let raw = evaluated["result"]["value"].as_str().unwrap_or("{}");
-        let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-        if state["ready"].as_bool() == Some(true) {
-            return Ok(json!({"status":"authenticated","authenticated":true,"pageReady":true}));
+        cdp.command(port, &target_id, "Page.enable", json!({})).await?;
+        cdp.command(port, &target_id, "Runtime.enable", json!({})).await?;
+        cdp.command(port, &target_id, "Page.navigate", json!({
+            "url": "https://muse.ai/thread/new"
+        })).await?;
+
+        const INSPECT: &str = r#"(() => {
+            const body = (document.body?.innerText || '').toLowerCase();
+            const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
+            const hydrated = !hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated';
+            const composer = document.querySelector('textarea');
+            const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+            const loginForm = !!document.querySelector('input[type="email"],input[name*="email" i],form[action*="login" i]');
+            const loginAction = [...document.querySelectorAll('a,button,[role="button"]')].some(e =>
+                visible(e) && /^(log in|sign in|登录|use another account)$/.test(
+                    (e.getAttribute('aria-label') || e.innerText || e.textContent || '').trim().toLowerCase()));
+            const login = !composer && (loginForm || loginAction || body.includes('create an account'));
+            const connecting = body.includes('connecting...');
+            const ready = document.readyState === 'complete' && !!composer && !composer.disabled && hydrated && !connecting;
+            return JSON.stringify({ready, login, connecting, hasComposer: !!composer, hydrated});
+        })()"#;
+        loop {
+            let evaluated = match cdp.command(port, &target_id, "Runtime.evaluate", json!({
+                "expression": INSPECT,
+                "returnByValue": true,
+                "awaitPromise": true
+            })).await {
+                Ok(value) => value,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(350))).await;
+                    continue;
+                }
+                Err(_) => return Ok(session_indeterminate(false)),
+            };
+            let raw = evaluated["result"]["value"].as_str().unwrap_or("{}");
+            let state: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+            if state["ready"].as_bool() == Some(true) {
+                return Ok(json!({"status":"authenticated","authenticated":true,"pageReady":true}));
+            }
+            if state["login"].as_bool() == Some(true) {
+                return Ok(json!({"status":"logged_out","authenticated":false,"pageReady":true}));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(json!({
+                    "status":"indeterminate",
+                    "authenticated":false,
+                    "pageReady":false,
+                    "connecting":state["connecting"].as_bool().unwrap_or(false)
+                }));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(350))).await;
         }
-        if state["login"].as_bool() == Some(true) {
-            return Ok(json!({"status":"logged_out","authenticated":false,"pageReady":true}));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(json!({
-                "status":"indeterminate",
-                "authenticated":false,
-                "pageReady":false,
-                "connecting":state["connecting"].as_bool().unwrap_or(false)
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(350)).await;
+    }).await;
+
+    match outcome {
+        Ok(result) => result,
+        // 总期限到了：不再等任何未完成的网络操作，直接给出"不确定"。
+        Err(_) => Ok(session_indeterminate(false)),
     }
 }
 
 async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &str) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let _ = media::clear_uploads(browser, account_key).await;
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     let Some(context) = runtime.contexts.get(account_key) else { return Ok(json!({"disposed":false})); };
     let id = context.id.clone();
@@ -1025,12 +1219,22 @@ async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &
 /// 返回 `Err` 表示清理**未完成**；此时 runtime 留在槽位里，下一次
 /// stop / shutdown 会继续尝试（重复调用因此是幂等的）。
 async fn stop_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value, String> {
-    let mut slot = browser.lock().await;
-    if slot.is_none() {
-        return Ok(json!({ "running": false, "stopped": false }));
-    }
+    stop_browser_with_lock_limit(browser, RUNTIME_LOCK_TIMEOUT).await
+}
+
+/// 与 [`stop_browser`] 相同，但锁等待期限可注入。
+///
+/// 测试用它验证"锁被占用时有界失败、且不触碰 Runtime 句柄与 profile"。
+async fn stop_browser_with_lock_limit(
+    browser: &Mutex<Option<BrowserRuntime>>,
+    lock_limit: Duration,
+) -> Result<Value, String> {
+    let mut slot = lock_bounded(browser, lock_limit).await?;
     // 借用只在求值这一句里；`release_after_stop` 还要可变借用槽位。
-    let outcome = slot.as_mut().expect("上面已确认存在").stop().await;
+    let outcome = match slot.as_mut() {
+        Some(runtime) => runtime.stop().await,
+        None => return Ok(json!({ "running": false, "stopped": false })),
+    };
     let report = match release_after_stop(&mut slot, outcome) {
         Ok(report) => report,
         Err(message) => {
@@ -1094,7 +1298,7 @@ impl Provider for MuseRuntimeProvider {
                     let key = fields.get("host_account_id").and_then(Value::as_str)
                         .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
-                    Ok(runtime_status(&self.browser, key).await)
+                    runtime_status(&self.browser, key).await
                 }
                 OP_CONTEXT_ENSURE => {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
@@ -1489,7 +1693,8 @@ mod tests {
                     Duration::from_secs(2), listener.accept()
                 ).await else { break; };
                 let mut bytes = vec![0_u8; 8192];
-                let size = tokio::io::AsyncReadExt::read(&mut socket, &mut bytes).await.unwrap_or(0);
+                // 客户端连上却不发请求时不能让测试代理任务永久挂起。
+                let size = read_test_http_request(&mut socket, &mut bytes, Duration::from_secs(10)).await;
                 let request = String::from_utf8_lossy(&bytes[..size]).to_string();
                 if request.starts_with("GET http://muse-proxy-test.invalid/") {
                     let _ = request_tx.send(request);
@@ -1568,6 +1773,83 @@ mod tests {
 
     /// 测试用的关闭宽限：足够覆盖正常路径，又不至于让失败用例拖时间。
     const TEST_GRACE: Duration = Duration::from_millis(50);
+
+    /// 带超时读取测试代理请求；无数据/超时返回 0，让任务继续走下一个连接。
+    async fn read_test_http_request<R>(reader: &mut R, buffer: &mut [u8], limit: Duration) -> usize
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        match tokio::time::timeout(limit, tokio::io::AsyncReadExt::read(reader, buffer)).await {
+            Ok(Ok(size)) => size,
+            _ => 0,
+        }
+    }
+
+    /// 发送/关闭永远不完成的 Sink，用来验证 CDP 发送有界。
+    struct HangingSink {
+        close_attempted: Arc<AtomicBool>,
+    }
+
+    impl futures::Sink<Message> for HangingSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.close_attempted.store(true, Ordering::SeqCst);
+            std::task::Poll::Pending
+        }
+    }
+
+    /// 永远不返回的 CDP 通道：模拟"发送卡住"。
+    struct HangingCdp;
+
+    impl SessionCdp for HangingCdp {
+        fn command<'a>(
+            &'a self,
+            _port: u16,
+            _target_id: &'a str,
+            _method: &'a str,
+            _params: Value,
+        ) -> SendFuture<'a, Value> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err("CDP 永不返回（测试）".to_string())
+            })
+        }
+    }
+
+    fn test_context() -> BrowserContext {
+        BrowserContext {
+            id: "test-context".to_string(),
+            proxy_server: None,
+            target_id: Some("test-target".to_string()),
+            media: None,
+            uploads: HashMap::new(),
+            active_video_task: None,
+            cancel_video_task: None,
+        }
+    }
+
 
     /// 脚本化的进程替身。
     ///
@@ -1993,5 +2275,133 @@ mod tests {
         ).expect("成功结果应原样返回");
         assert_eq!(report.exit_path, ExitPath::Signalled);
         assert!(slot.is_none(), "只有确认关闭后才允许清空槽位");
+    }
+
+    // ── 等待边界的确定性测试 ────────────────────────────────────
+    //
+    // 这些用例不启动 Chromium：发送走假 Sink，CDP 通道走假实现，
+    // 断言的是"多久返回"和"返回后资源怎么处理"，而不是某个错误文案。
+
+    /// 发送卡住：必须返回明确错误，并且**尝试**关闭连接后放弃它。
+    #[tokio::test]
+    async fn cdp_send_timeout_returns_error_and_attempts_close() {
+        let close_attempted = Arc::new(AtomicBool::new(false));
+        let mut sink = HangingSink {
+            close_attempted: close_attempted.clone(),
+        };
+        let started = tokio::time::Instant::now();
+        let error = send_or_close(
+            &mut sink,
+            &json!({"id":1,"method":"Runtime.evaluate","params":{}}),
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .await
+        .expect_err("发送卡住时必须报错，不能假装成功");
+
+        assert!(error.contains("超时"), "错误应说明发送超时：{error}");
+        assert!(
+            close_attempted.load(Ordering::SeqCst),
+            "发送超时后必须尝试关闭连接，再让它随作用域释放"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "发送与关闭都必须有界；实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 关闭卡住：`close_cdp_socket` 必须按时返回 false，不能阻塞 Runtime 关闭。
+    #[tokio::test]
+    async fn cdp_close_timeout_returns_instead_of_hanging() {
+        let mut sink = HangingSink {
+            close_attempted: Arc::new(AtomicBool::new(false)),
+        };
+        let started = tokio::time::Instant::now();
+        let closed = close_cdp_socket(&mut sink, Duration::from_millis(30)).await;
+
+        assert!(!closed, "对端不配合时关闭不能报成功");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "关闭必须有界；实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Runtime 锁被占用：stop 必须**有界失败**，而不是无限等待。
+    #[tokio::test]
+    async fn stop_browser_lock_timeout_is_bounded() {
+        let browser = Mutex::new(None);
+        let guard = browser.lock().await;
+        let started = tokio::time::Instant::now();
+        let error = stop_browser_with_lock_limit(&browser, Duration::from_millis(30))
+            .await
+            .expect_err("锁被占用时 stop 必须失败而不是挂住");
+
+        assert!(error.contains("锁超时"), "错误应指明锁等待超时：{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "等待锁必须有界；实际耗时 {:?}",
+            started.elapsed()
+        );
+        drop(guard);
+        // 超时路径不碰槽位：空槽位仍然是空的，不会伪造出"已停止"的状态
+        assert!(browser.lock().await.is_none());
+    }
+
+    /// 锁超时不得改动槽位里的句柄：丢了就再也没法重试关闭或清理 profile。
+    #[tokio::test]
+    async fn runtime_lock_timeout_keeps_existing_handle() {
+        let slot: Mutex<Option<u32>> = Mutex::new(Some(42));
+        let guard = slot.lock().await;
+        let error = lock_bounded(&slot, Duration::from_millis(30))
+            .await
+            .expect_err("锁被占用时必须超时");
+
+        assert!(error.contains("锁超时"), "错误应指明锁等待超时：{error}");
+        drop(guard);
+        assert_eq!(
+            *slot.lock().await,
+            Some(42),
+            "锁等待超时不能清空或替换仍然有效的句柄"
+        );
+    }
+
+    /// CDP 请求内部卡住时，verify_session 的总期限仍然生效。
+    #[tokio::test]
+    async fn verify_session_total_deadline_covers_hanging_cdp() {
+        let mut context = test_context();
+        let budget = Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + budget;
+        let started = tokio::time::Instant::now();
+        let value = verify_context_session(1, &mut context, &HangingCdp, deadline)
+            .await
+            .expect("总期限到点时应返回不确定，而不是报错或挂住");
+
+        assert_eq!(value["status"], "indeterminate");
+        assert_eq!(value["authenticated"], false);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "总期限必须覆盖内部发送；实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 测试代理遇到连上但不发请求的客户端时，读取必须超时退出。
+    #[tokio::test]
+    async fn test_proxy_read_times_out_for_silent_client() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut buffer = [0_u8; 16];
+        let started = tokio::time::Instant::now();
+        let size =
+            read_test_http_request(&mut server, &mut buffer, Duration::from_millis(30)).await;
+
+        assert_eq!(size, 0, "没有数据时应返回 0，让代理任务继续处理下一个连接");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "读取必须有界；实际耗时 {:?}",
+            started.elapsed()
+        );
+        drop(client);
     }
 }
