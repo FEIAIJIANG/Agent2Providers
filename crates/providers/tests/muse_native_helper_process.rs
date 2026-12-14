@@ -135,9 +135,11 @@ async fn exercise_helper_process(instance: usize) {
         )
         .await;
         let response = receive(&mut stdout, request_id).await;
-        assert!(
-            response.error.is_some(),
-            "malformed account identity case {index} must be rejected before runtime lookup"
+        let error = response.error.expect("malformed account identity must be rejected");
+        assert_eq!(
+            error.message,
+            "宿主账号绑定无效",
+            "malformed account identity case {index} must fail at the identity validation boundary"
         );
     }
 
@@ -191,22 +193,23 @@ async fn exercise_helper_process(instance: usize) {
     )
     .await;
     let malformed_media = receive(&mut stdout, 5).await;
-    assert!(
-        malformed_media.error.is_some(),
-        "video generation must reject a missing host account, task id, prompt and bounds"
+    assert_eq!(
+        malformed_media.error.expect("empty video payload must be rejected").message,
+        "视频生成参数无效",
+        "empty video payload must fail shape validation before browser access"
     );
 
     // The process boundary must validate every typed field and reject extra
     // caller-controlled fields before touching a browser or account context.
     let invalid_media_payloads = [
-        json!({"host_account_id":"account-1","task_id":"","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}),
-        json!({"host_account_id":" account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}),
-        json!({"host_account_id":"account-1","task_id":"task-1","prompt":7,"duration_seconds":8,"aspect_ratio":"16:9"}),
-        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":true,"aspect_ratio":"16:9"}),
-        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":16}),
-        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9","account_key":"attacker"}),
+        (json!({"host_account_id":"account-1","task_id":"","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}), "视频任务 ID 无效"),
+        (json!({"host_account_id":" account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}), "宿主账号绑定无效"),
+        (json!({"host_account_id":"account-1","task_id":"task-1","prompt":7,"duration_seconds":8,"aspect_ratio":"16:9"}), "视频提示词必须是文本"),
+        (json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":true,"aspect_ratio":"16:9"}), "视频时长无效"),
+        (json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":16}), "视频宽高比无效"),
+        (json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9","account_key":"attacker"}), "视频生成只接受宿主账号、任务 ID、提示词、时长和宽高比"),
     ];
-    for (index, payload) in invalid_media_payloads.into_iter().enumerate() {
+    for (index, (payload, expected_error)) in invalid_media_payloads.into_iter().enumerate() {
         let request_id = 6 + index as i64;
         send(
             &mut stdin,
@@ -222,21 +225,23 @@ async fn exercise_helper_process(instance: usize) {
         )
         .await;
         let response = receive(&mut stdout, request_id).await;
-        assert!(
-            response.error.is_some(),
-            "invalid media payload case {index} must be rejected at the helper boundary"
+        let error = response.error.expect("invalid media payload must be rejected");
+        assert_eq!(
+            error.message,
+            expected_error,
+            "invalid media payload case {index} must fail its specific validation before browser access"
         );
     }
 
     // Cancellation and image operations share the same trusted account boundary.
     let invalid_followup_calls = [
-        ("media.cancel_video_generation", json!({"host_account_id":" account-1","task_id":"task-1"})),
-        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":" task-1"})),
-        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\n1"})),
-        ("media.generate_image", json!({"host_account_id":"account/1","prompt":"hello"})),
+        ("media.cancel_video_generation", json!({"host_account_id":" account-1","task_id":"task-1"}), "宿主账号绑定无效"),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":" task-1"}), "视频任务 ID 无效"),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\n1"}), "视频任务 ID 无效"),
+        ("media.generate_image", json!({"host_account_id":"account/1","prompt":"hello"}), "宿主账号绑定无效"),
     ];
-    for (index, (operation, payload)) in invalid_followup_calls.into_iter().enumerate() {
-        let request_id = 20 + index as i64;
+    for (index, (operation, payload, expected_error)) in invalid_followup_calls.into_iter().enumerate() {
+        let request_id = 40 + index as i64;
         send(
             &mut stdin,
             request_id,
@@ -251,16 +256,18 @@ async fn exercise_helper_process(instance: usize) {
         )
         .await;
         let response = receive(&mut stdout, request_id).await;
-        assert!(
-            response.error.is_some(),
-            "invalid {operation} payload case {index} must be rejected"
+        let error = response.error.expect("invalid follow-up payload must be rejected");
+        assert_eq!(
+            error.message,
+            expected_error,
+            "invalid {operation} payload case {index} must fail the intended validation"
         );
     }
 
     // Rejected CDP and malformed media calls must not poison the process-level RPC loop.
     // The protocol ping is provider-independent and should still receive a reply.
-    send(&mut stdin, 30, proto::methods::gateway::PING, json!({})).await;
-    let ping = receive(&mut stdout, 30).await;
+    send(&mut stdin, 60, proto::methods::gateway::PING, json!({})).await;
+    let ping = receive(&mut stdout, 60).await;
     assert!(ping.error.is_none(), "helper must remain responsive after a rejected operation");
     assert_eq!(ping.result, Some(Value::Null));
 
