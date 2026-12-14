@@ -231,7 +231,7 @@ async fn exercise_helper_process(instance: usize) {
     let invalid_followup_calls = [
         ("media.cancel_video_generation", json!({"host_account_id":" account-1","task_id":"task-1"})),
         ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":" task-1"})),
-        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\\n1"})),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\n1"})),
         ("media.generate_image", json!({"host_account_id":"account/1","prompt":"hello"})),
     ];
     for (index, (operation, payload)) in invalid_followup_calls.into_iter().enumerate() {
