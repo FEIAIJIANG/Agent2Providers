@@ -25,8 +25,9 @@
 //! `send` → 上游 TCP 窗口收缩。整条链路不需要任何一处主动轮询。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use agent2api_provider_protocol as proto;
 use serde_json::Value;
@@ -36,6 +37,9 @@ use crate::ctx::{CallGateway, PluginCtx, StoreError};
 pub use crate::errors::{control_error_with_sign_in, control_error_with_timing};
 use crate::provider::{BoxProvider, ConversationSink, Provider, SinkInner};
 pub use crate::serve_options::{serve_blocking, serve_blocking_with, ServeOptions};
+
+/// 关闭时等待在途请求结束的默认宽限（见 [`ServeOptions::shutdown_grace`]）。
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// 全局宿主句柄（供 `log_info!` 这类宏在任意位置打日志）。
 static HOST: OnceLock<Arc<Serve>> = OnceLock::new();
@@ -118,7 +122,13 @@ pub(crate) struct Serve {
     /// 所有 provider（`Arc` 是为了让派发出去的 task 能持有）。
     providers: Vec<Arc<dyn Provider>>,
     /// 网关的写端。
-    out: Mutex<tokio::io::Stdout>,
+    ///
+    /// ── 为什么是 `Box<dyn AsyncWrite>` 而不是 `Stdout` ─────────────
+    /// 收尾顺序（排空 → 关闭 → 静默屏障 → 退出）是这个文件里最容易写错的
+    /// 一块，而它恰恰是唯一没法用 `Stdout` 测的部分：测试既读不到真实
+    /// stdout，也不该在断言失败时把测试进程带走。抽成 trait 对象后，测试
+    /// 用一条 `tokio::io::duplex` 管道就能确定性地观察每一帧与每一个时序。
+    out: Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>,
     /// 回调的应答等待者。
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, proto::WireError>>>>,
     /// 下一个请求 id（0 保留给通知）。
@@ -128,9 +138,28 @@ pub(crate) struct Serve {
     options: ServeOptions,
     /// 在途的流式调用：id → (取消信号, 额度池)。
     running: Mutex<HashMap<i64, Running>>,
-    /// 正在关闭。
+    /// 正在关闭（不再接受新请求）。
     closing: AtomicBool,
     cleanup: Mutex<Option<Result<(), String>>>,
+    /// 在途请求数：已派发、还没结束的业务 task。
+    ///
+    /// ── 为什么必须有它 ────────────────────────────────────────
+    /// `dispatch` 把每条请求 `tokio::spawn` 出去就不管了。没有计数时，
+    /// `shutdown_providers()` 根本不知道还有 `native_call` 正跑在 provider
+    /// 上，会直接 `provider.shutdown()` —— 浏览器与连接池在别人手里被拆掉，
+    /// 而那条请求最后可能连一帧应答都发不出去。
+    inflight: AtomicUsize,
+    /// 在途归零的通知（收尾方据此等待排空）。
+    drained: tokio::sync::Notify,
+    /// 已进入「准备退出进程」阶段：此后拒绝任何新的写出。
+    ///
+    /// ── 它防的是什么 ──────────────────────────────────────────
+    /// `process::exit` 不走析构、不等任何 task。若此刻另一个 task 正停在
+    /// `write_frame` 的 `write_all` 中途，管道里就留下半行 JSON，而网关的
+    /// 读侧会从那一行起**永久错位**（后续每一帧都被拼到残行后面）。
+    exiting: AtomicBool,
+    /// 关闭时等排空的宽限。
+    shutdown_grace: Duration,
 }
 
 /// 一条在途流式调用的状态。
@@ -139,23 +168,61 @@ struct Running {
     credit: Arc<Semaphore>,
 }
 
+/// 在途请求计数守卫。
+///
+/// 无论正常返回、报错还是 panic 展开，`Drop` 都会把计数减回去并在归零时
+/// 唤醒收尾方。把「减一」交给 Drop 而不是写在 task 末尾，是因为业务代码
+/// panic 时末尾那行不会执行 —— 那样关闭会一直等到宽限耗尽。
+struct InflightGuard {
+    host: Arc<Serve>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.host.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.host.drained.notify_waiters();
+        }
+    }
+}
+
 impl Serve {
     fn new(providers: Vec<BoxProvider>, options: ServeOptions) -> Self {
+        Self::with_output(providers, options, Box::new(tokio::io::stdout()))
+    }
+
+    fn with_output(
+        providers: Vec<BoxProvider>,
+        options: ServeOptions,
+        out: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    ) -> Self {
         Self {
             providers: providers.into_iter().map(Arc::from).collect(),
-            out: Mutex::new(tokio::io::stdout()),
+            out: Mutex::new(out),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             env: RwLock::new(None),
+            shutdown_grace: options.shutdown_grace.unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             options,
             running: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             cleanup: Mutex::new(None),
+            inflight: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+            exiting: AtomicBool::new(false),
         }
     }
 
     async fn write(&self, frame: proto::Frame) -> std::io::Result<()> {
         let mut out = self.out.lock().await;
+        // 退出阶段拒绝新帧：此后进程随时可能消失，写一半就等于在管道里
+        // 留半行 JSON。已经在锁内开始的帧不受影响 —— 它整帧写完才释放锁，
+        // 而 `quiesce_output` 正是靠这把锁等它写完。
+        if self.exiting.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "插件宿主正在退出，不再写出",
+            ));
+        }
         proto::write_frame(&mut *out, &frame).await
     }
 
@@ -166,6 +233,12 @@ impl Serve {
         let host = self.clone();
         tokio::spawn(async move {
             let mut out = host.out.lock().await;
+            if host.exiting.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "插件宿主正在退出，不再写出",
+                ));
+            }
             if cancel.is_cancelled() {
                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "调用已被取消"));
             }
@@ -205,11 +278,40 @@ impl Serve {
         let _ = self.write(frame).await;
     }
 
+    /// 收尾：停止收新请求 → 取消流式 → 叫醒回调等待者 → 等在途结束 →
+    /// 关 provider。**重复调用安全**（第二次直接复用第一次的结果）。
+    ///
+    /// ── 顺序为什么是这个顺序（改之前读完）────────────────────────
+    /// 1. 先置 `closing`：读循环据此回「正在关闭」，不再派发新 task。
+    /// 2. 取消所有在途流式调用：它们本就设计成可取消，会在下一个 await 点
+    ///    收尾并回 ABORTED，写帧本身是独立 task，取消不会留半行 JSON。
+    /// 3. `fail_pending`：这是让「在途控制面请求」自己结束的关键。它们是
+    ///    `native_call` 这类不可抢占的调用，正卡在等网关回调（`store.get`）。
+    ///    不 abort 它，而是让它等的那条 oneshot 立刻返回错误 —— 业务代码
+    ///    沿正常路径 unwind，然后照常回一帧错误应答。
+    /// 4. 等在途计数归零（有宽限）：此时**没有**任何请求还在用 provider。
+    /// 5. 最后才 `provider.shutdown()`：浏览器与连接池不会在别人手里被拆。
     async fn shutdown_providers(&self) -> Result<(), String> {
         let mut cleanup = self.cleanup.lock().await;
-        if let Some(result) = cleanup.as_ref() { return result.clone(); }
+        if let Some(result) = cleanup.as_ref() {
+            // 已经收过尾：直接复用结果。持锁等待的第二个调用者走到这里时，
+            // 资源早已释放完，不会重复释放、也不会重复调 provider.shutdown。
+            return result.clone();
+        }
         self.closing.store(true, Ordering::Release);
-        for running in self.running.lock().await.values() { running.cancel.cancel(); }
+        for running in self.running.lock().await.values() {
+            running.cancel.cancel();
+        }
+        self.fail_pending("插件宿主正在关闭，未收到网关应答").await;
+        if !self.drain_inflight().await {
+            // 宽限到了也必须继续：永久等下去比资源晚释放更糟（网关重启
+            // Helper 时会一直等到自己超时）。留下可诊断的记录而不是静默。
+            eprintln!(
+                "provider host: 关闭宽限 {:?} 内仍有 {} 个在途请求未结束，继续收尾",
+                self.shutdown_grace,
+                self.inflight.load(Ordering::Acquire),
+            );
+        }
         let mut result = Ok(());
         for provider in &self.providers {
             if let Err(error) = provider.shutdown().await { if result.is_ok() { result = Err(error); } }
@@ -218,11 +320,104 @@ impl Serve {
         result
     }
 
+    /// 让所有还在等网关应答的回调等待者立刻拿到错误。
+    ///
+    /// 不做这件事的话，一条卡在 `store.get` 的 `native_call` 会一直挂着：
+    /// 它的 JoinHandle 没人持有，只能等到进程退出时被静默丢弃 —— 期间
+    /// `shutdown` 要么干等整个宽限，要么在它还在用浏览器时把浏览器拆掉。
+    async fn fail_pending(&self, message: &str) {
+        let mut pending = self.pending.lock().await;
+        if pending.is_empty() { return; }
+        let error = proto::WireError::with_code(message, proto::WireError::ABORTED);
+        for (_, waiter) in pending.drain() {
+            // 接收端可能已经被取消（调用方 Future 先 drop 了）——那正是它
+            // 自己的清理路径，这里发送失败属于正常。
+            let _ = waiter.send(Err(error.clone()));
+        }
+    }
+
+    /// 等在途请求全部结束；宽限内没等到就返回 `false`。
+    async fn drain_inflight(&self) -> bool {
+        if self.inflight.load(Ordering::Acquire) == 0 { return true; }
+        let deadline = tokio::time::Instant::now() + self.shutdown_grace;
+        loop {
+            // 与 `Cancel::cancelled` 同样的登记顺序：先登记等待者再复查计数，
+            // 避免「计数刚好归零」恰好发生在登记之前而丢掉这次唤醒。
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inflight.load(Ordering::Acquire) == 0 { return true; }
+            match tokio::time::timeout_at(deadline, notified).await {
+                Ok(()) => continue,
+                Err(_) => return self.inflight.load(Ordering::Acquire) == 0,
+            }
+        }
+    }
+
+    /// 进入「准备退出进程」阶段：此后 [`Serve::write`] 拒绝任何新帧。
+    fn block_new_writes(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    /// 写静默屏障：拿到写锁再立刻释放。
+    ///
+    /// `write_frame` 在持锁期间完成整帧的 `write_all` + `flush`，所以能拿到
+    /// 这把锁就等于「此刻没有任何 task 停在帧的中间」。做完这一步再退出
+    /// 进程，管道里就不会留下半行 JSON。
+    async fn quiesce_output(&self) {
+        drop(self.out.lock().await);
+    }
+
+    /// 收尾之后退出进程。
+    ///
+    /// 顺序是「先静默、再退出」：`std::process::exit` 不等任何 task，
+    /// 直接退会把正在写的帧截断。测试通过 [`ServeOptions::exit_process`]
+    /// 换成不杀进程的钩子，否则一次 `shutdown` 会带走测试进程本身。
+    async fn exit_process(&self, code: i32) {
+        self.block_new_writes();
+        self.quiesce_output().await;
+        match self.options.exit_process {
+            Some(hook) => hook(code),
+            None => std::process::exit(code),
+        }
+    }
+
     async fn run(self: &Arc<Self>) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
-        let mut reader = proto::frame::buffered(stdin);
+        let reader = proto::frame::buffered(stdin);
+        self.run_with_reader(reader).await
+    }
+
+    /// 主循环 + 统一收尾（抽出来是为了让测试能注入可控的 stdin）。
+    async fn run_with_reader<R>(self: &Arc<Self>, mut reader: R) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        let outcome = self.read_loop(&mut reader).await;
+
+        // ── 统一退出漏斗 ────────────────────────────────────────
+        // 无论是 EOF 还是协议错误，都必须走完「收尾 → 静默 → 才允许退出」。
+        // 两条路径的调用方（`serve_blocking_with`）随后都会 `process::exit`，
+        // 少了静默屏障就会把半行 JSON 留在管道里。
+        let closed = self.shutdown_providers().await.map_err(std::io::Error::other);
+        self.block_new_writes();
+        self.quiesce_output().await;
+
+        match outcome {
+            // 协议/IO 错误优先上报：它才是「为什么退出」的真因，
+            // provider 关闭失败只是收尾阶段的次生结果。
+            Err(error) => Err(error),
+            Ok(()) => closed,
+        }
+    }
+
+    /// 读 stdin 并派发，直到 EOF 或协议错误。
+    async fn read_loop<R>(self: &Arc<Self>, reader: &mut R) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
         loop {
-            match proto::read_frame(&mut reader).await {
+            match proto::read_frame(reader).await {
                 Ok(Some(frame)) => match frame.kind() {
                     proto::FrameKind::Request => {
                         if self.closing.load(Ordering::Acquire) {
@@ -243,17 +438,16 @@ impl Serve {
                     // 免得一个多余的帧把整个宿主判死。
                     proto::FrameKind::Event | proto::FrameKind::Unknown => {}
                 },
-                Ok(None) => break, // EOF：网关关了 stdin，正常退出
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    // 帧坏了：不能信任后续字节边界，退出让网关重启我们
-                    eprintln!("provider host: 帧格式错误，退出: {e}");
-                    let _ = self.shutdown_providers().await;
+                Ok(None) => return Ok(()), // EOF：网关关了 stdin，正常退出
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        // 帧坏了：不能信任后续字节边界，退出让网关重启我们
+                        eprintln!("provider host: 帧格式错误，退出: {e}");
+                    }
                     return Err(e);
                 }
-                Err(e) => { let _ = self.shutdown_providers().await; return Err(e); }
             }
         }
-        self.shutdown_providers().await.map_err(std::io::Error::other)
     }
 
     /// 派发一个请求到独立 task。
@@ -291,11 +485,44 @@ impl Serve {
         let timeouts = serde_json::from_value::<crate::timeouts::Timeouts>(
             params.get("timeouts").cloned().unwrap_or(Value::Null),
         ).unwrap_or_default();
+
+        // ── SHUTDOWN 不计入在途 ────────────────────────────────
+        // 它正是收尾的发起者。若把自己也计进去，「等排空」就变成自己等
+        // 自己 —— 只能靠宽限超时才继续，白白多等一整个宽限。
+        let guard = (method != proto::methods::gateway::SHUTDOWN).then(|| {
+            self.inflight.fetch_add(1, Ordering::AcqRel);
+            InflightGuard { host: self.clone() }
+        });
+
         tokio::spawn(async move {
-            crate::timeouts::scope(
-                timeouts,
-                crate::log_context::scope(context, host.handle(id, &method, params)),
-            ).await;
+            // 守卫留在这一层：内层业务 task 即使 panic 展开，计数仍会归零，
+            // 关闭不会因为一次 panic 而等满整个宽限。
+            let _guard = guard;
+            let worker = tokio::spawn({
+                let host = host.clone();
+                async move {
+                    crate::timeouts::scope(
+                        timeouts,
+                        crate::log_context::scope(context, host.handle(id, &method, params)),
+                    ).await;
+                }
+            });
+            // ── 为什么再套一层 task ────────────────────────────
+            // 作者代码 panic 会让内层 task 直接消失，那条请求就永远没有
+            // 应答，网关只能干等到超时。接住 JoinError 回一帧明确错误；
+            // 其它请求与其它 provider 完全不受影响（panic 不跨 task）。
+            if let Err(error) = worker.await {
+                if error.is_panic() {
+                    host.reply_err(
+                        id,
+                        proto::WireError::with_code(
+                            "提供商处理器 panic，本次请求已中止",
+                            proto::WireError::INTERNAL,
+                        ),
+                    )
+                    .await;
+                }
+            }
         });
     }
 
@@ -307,8 +534,12 @@ impl Serve {
             proto::methods::gateway::SHUTDOWN => {
                 match self.shutdown_providers().await {
                     Ok(()) => {
+                        // 先把自己这帧应答完整写出，再做静默屏障、最后才退出。
+                        // 原先这里 reply 完直接 `process::exit(0)`：若另一条
+                        // task 正停在 write_all 中途，进程消失就把那帧截断在
+                        // 管道里，网关读侧会从半行 JSON 起永久错位。
                         self.reply(id, Value::Null).await;
-                        std::process::exit(0);
+                        self.exit_process(0).await;
                     }
                     Err(message) => self.reply_err(id, crate::errors::to_wire_error(message)).await,
                 }
@@ -703,6 +934,14 @@ impl Serve {
             .lock()
             .await
             .insert(id, Running { cancel: cancel.clone(), credit: credit.clone() });
+        // ── 为什么登记完还要再查一次关闭 ─────────────────────────
+        // 这条流可能在 `closing` 置位**之前**就被派发出来了，于是 shutdown
+        // 扫 `running` 的时候它还没登记，会被漏掉：「取消所有在途流」对它
+        // 失效，它要么跑到上游超时，要么拖满整个宽限。补一次就地取消，
+        // 把「登记」与「扫表」之间的这个窗口封掉。
+        if self.closing.load(Ordering::Acquire) {
+            cancel.cancel();
+        }
 
         let mut sink = StreamSink {
             host: self.clone(),
@@ -823,7 +1062,19 @@ impl CallGateway for CallHandle {
             }
             let id = host.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
-            host.pending.lock().await.insert(id, tx);
+            {
+                let mut pending = host.pending.lock().await;
+                // ── 为什么在持锁状态里复查关闭标记 ──────────────────
+                // shutdown 的 `fail_pending` 也要拿这把锁，所以「登记」与
+                // 「清空」不会交错：要么它先清空、我们这里看见 closing 直接
+                // 放弃登记；要么我们先登记、它随后把这条一起清掉。
+                // 少了这一步，关闭期间新登记的回调会永远没人应答 —— 整条
+                // 请求挂在那里，直到进程退出才被静默丢弃。
+                if host.closing.load(Ordering::Acquire) {
+                    return Err(StoreError::Unavailable("插件宿主正在关闭".into()));
+                }
+                pending.insert(id, tx);
+            }
             let _waiter = CallbackWaitGuard { host: host.clone(), id };
             let frame = proto::Frame {
                 id,
@@ -943,3 +1194,360 @@ impl SinkInner for StreamSink {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! 关闭顺序的确定性回归。
+    //!
+    //! ── 为什么不依赖真实 Muse ──────────────────────────────────
+    //! 这里要验的是「关闭与在途请求的时序」，与账号、Cookie、网络都无关。
+    //! 用一条 `tokio::io::duplex` 冒充 stdin/stdout 之后，测试既能逐帧看到
+    //! 插件写出了什么，也能精确控制业务什么时候结束 —— 每个断言都是确定的。
+    //!
+    //! ── 这些用例在修什么 ──────────────────────────────────────
+    //! 改动前：`dispatch` 把请求 spawn 出去就不再管，`shutdown_providers`
+    //! 直接 `provider.shutdown()`，于是
+    //!   1. provider 会在 `native_call` 还在用浏览器时被拆掉；
+    //!   2. 等网关回调的请求永远等不到应答（没有人清 `pending`）；
+    //!   3. `process::exit` 可能把某帧截断在管道里。
+    //! 每条用例都对应其中一个，且都是「旧实现必然失败」的形态。
+
+    use super::*;
+    use crate::provider::{ProviderMeta, SendFuture};
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    /// 假 provider 的可控状态：测试通过它决定业务何时开始、何时结束。
+    #[derive(Default)]
+    struct FakeState {
+        /// 业务正在执行（`provider.shutdown()` 据此判定是否发生了并发）。
+        busy: AtomicBool,
+        /// 闸门是否已经放开。
+        gate_open: AtomicBool,
+        /// `shutdown()` 被调用的次数。
+        shutdowns: AtomicUsize,
+        /// 是否观察到「在业务仍忙时调用了 shutdown」。
+        shutdown_while_busy: AtomicBool,
+        /// 业务进入的通知。
+        entered: Notify,
+        /// 放开闸门的通知。
+        gate: Notify,
+    }
+
+    impl FakeState {
+        fn open_gate(&self) {
+            self.gate_open.store(true, Ordering::Release);
+            self.gate.notify_waiters();
+        }
+
+        /// 等到业务真的进入。
+        ///
+        /// 先登记等待者再复查标志，与 [`Cancel::cancelled`] 同一个写法：
+        /// 少了这一步，通知恰好发生在登记之前就会丢唤醒，测试变成偶发挂起。
+        async fn wait_entered(&self) {
+            loop {
+                let notified = self.entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.busy.load(Ordering::Acquire) { return; }
+                notified.await;
+            }
+        }
+
+        async fn wait_gate(&self) {
+            loop {
+                let notified = self.gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.gate_open.load(Ordering::Acquire) { return; }
+                notified.await;
+            }
+        }
+    }
+
+    struct FakeProvider {
+        id: String,
+        state: Arc<FakeState>,
+    }
+
+    impl FakeProvider {
+        fn new(id: &str) -> (Self, Arc<FakeState>) {
+            let state = Arc::new(FakeState::default());
+            (Self { id: id.to_string(), state: state.clone() }, state)
+        }
+    }
+
+    impl Provider for FakeProvider {
+        fn meta(&self) -> ProviderMeta {
+            ProviderMeta::new(self.id.clone(), "fake")
+        }
+
+        fn shutdown<'a>(&'a self) -> SendFuture<'a, ()> {
+            Box::pin(async move {
+                self.state.shutdowns.fetch_add(1, Ordering::AcqRel);
+                if self.state.busy.load(Ordering::Acquire) {
+                    self.state.shutdown_while_busy.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+        }
+
+        fn native_call<'a>(
+            &'a self, ctx: &'a PluginCtx, caller: &'a str, _helper: &'a str,
+            operation: &'a str, _payload: &'a Value,
+        ) -> SendFuture<'a, Value> {
+            Box::pin(async move {
+                match operation {
+                    // 卡在闸门上：让「关闭」撞上一条还在跑的请求。
+                    "hold" => {
+                        self.state.busy.store(true, Ordering::Release);
+                        self.state.entered.notify_waiters();
+                        self.state.wait_gate().await;
+                        self.state.busy.store(false, Ordering::Release);
+                        Ok(json!({ "operation": "hold" }))
+                    }
+                    // 真走一次网关回调：没有 fail_pending 时它会永久挂起。
+                    "callback" => match ctx.store_get(&self.id, "").await {
+                        Ok(_) => Ok(json!({ "operation": "callback" })),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    "panic" => panic!("fake provider 故意 panic"),
+                    other => Ok(json!({ "operation": other, "caller": caller })),
+                }
+            })
+        }
+    }
+
+    fn boxed(provider: FakeProvider) -> BoxProvider {
+        Box::new(provider)
+    }
+
+    /// 默认宽限取得比测试里的人为延迟短很多，用例才跑得快；
+    /// 唯一需要「等得到」的用例（在途请求）用的是 50ms 延迟，仍远小于它。
+    fn options() -> ServeOptions {
+        ServeOptions { shutdown_grace: Some(Duration::from_millis(500)), ..Default::default() }
+    }
+
+    struct Harness {
+        host: Arc<Serve>,
+        /// 网关 → 插件的写端；`None` 表示已经 EOF。
+        stdin: Option<tokio::io::DuplexStream>,
+        /// 插件 → 网关的读端。
+        stdout: tokio::io::BufReader<tokio::io::DuplexStream>,
+        runner: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    fn harness(providers: Vec<BoxProvider>, options: ServeOptions) -> Harness {
+        let (from_gateway, to_helper) = tokio::io::duplex(1 << 16);
+        let (from_helper, to_gateway) = tokio::io::duplex(1 << 16);
+        let host = Arc::new(Serve::with_output(providers, options, Box::new(from_helper)));
+        let runner = {
+            let host = host.clone();
+            tokio::spawn(async move { host.run_with_reader(proto::frame::buffered(to_helper)).await })
+        };
+        Harness {
+            host,
+            stdin: Some(from_gateway),
+            stdout: proto::frame::buffered(to_gateway),
+            runner,
+        }
+    }
+
+    impl Harness {
+        async fn send(&mut self, id: i64, method: &str, params: Value) {
+            let frame = proto::Frame {
+                id,
+                method: Some(method.to_string()),
+                params: Some(params),
+                ..Default::default()
+            };
+            let stdin = self.stdin.as_mut().expect("stdin 应仍然打开");
+            proto::write_frame(stdin, &frame).await.expect("请求帧应能写入");
+        }
+
+        async fn recv(&mut self) -> proto::Frame {
+            tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut self.stdout))
+                .await
+                .expect("应答必须在超时前到达（否则就是关闭路径挂住了）")
+                .expect("帧应可读")
+                .expect("stdout 不应在应答前关闭")
+        }
+
+        fn close_stdin(&mut self) {
+            self.stdin = None;
+        }
+
+        async fn wait_runner(&mut self) -> std::io::Result<()> {
+            (&mut self.runner).await.expect("主循环 task 不应 panic")
+        }
+    }
+
+    /// 关闭撞上「正在执行的 native_call」：必须等它结束再关 provider。
+    ///
+    /// 旧实现里 `shutdown_providers` 不知道有在途请求，会立刻
+    /// `provider.shutdown()` —— 浏览器就这样在别人手里被拆掉。
+    #[tokio::test]
+    async fn shutdown_waits_for_in_flight_native_call_before_closing_provider() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+        assert!(state.busy.load(Ordering::Acquire), "业务应已在执行中");
+
+        h.close_stdin(); // stdin EOF：触发收尾
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state.open_gate();
+
+        let reply = h.recv().await;
+        assert_eq!(reply.id, 1);
+        assert!(reply.error.is_none(), "在途请求应正常完成：{:?}", reply.error);
+
+        h.wait_runner().await.expect("EOF 收尾应成功");
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1, "provider.shutdown 应被调用一次");
+        assert!(
+            !state.shutdown_while_busy.load(Ordering::Acquire),
+            "provider.shutdown 不得与仍在执行的请求并发"
+        );
+    }
+
+    /// 一条正等网关回调的请求，在宿主关闭时必须被唤醒并收到明确错误。
+    ///
+    /// 旧实现没有人清 `pending`：这条请求会一直挂着，直到进程退出才被
+    /// 静默丢弃 —— 网关侧表现为一条毫无线索的超时。
+    #[tokio::test]
+    async fn shutdown_releases_pending_callback_waiters() {
+        let (fake, _state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        h.send(5, "native.call", json!({ "provider": "fake", "operation": "callback" })).await;
+
+        // 先读到 provider 发出的回调请求 —— 说明它此刻正卡在等应答。
+        let callback = h.recv().await;
+        assert_eq!(callback.kind(), proto::FrameKind::Request);
+        assert_eq!(callback.method.as_deref(), Some(proto::methods::plugin::STORE_GET));
+        assert_eq!(h.host.pending.lock().await.len(), 1, "此刻应有一个等待中的回调");
+
+        h.close_stdin(); // 网关不再应答，直接 EOF
+
+        let reply = h.recv().await;
+        assert_eq!(reply.id, 5, "原请求必须收到明确结局，不能永久挂起");
+        assert!(reply.error.is_some(), "回调因宿主关闭而失败，请求应回错误帧");
+
+        h.wait_runner().await.expect("收尾应成功");
+        assert!(h.host.pending.lock().await.is_empty(), "关闭后不得残留 pending 等待者");
+    }
+
+    /// 关闭开始后到达的请求必须被明确拒绝，不得再派发执行。
+    #[tokio::test]
+    async fn requests_arriving_after_shutdown_start_are_rejected() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        // stdin 仍开着，只把宿主推进收尾：模拟「关闭已开始，读循环还能读到帧」。
+        h.host.shutdown_providers().await.expect("收尾应成功");
+
+        h.send(2, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        let reply = h.recv().await;
+        assert_eq!(reply.id, 2);
+        let error = reply.error.expect("关闭中的请求必须收到明确错误");
+        assert!(error.message.contains("正在关闭"), "实际错误：{error}");
+        assert!(!state.busy.load(Ordering::Acquire), "关闭中的请求不得被派发执行");
+    }
+
+    /// 重复 shutdown 安全：provider 只释放一次，第二次直接复用结果。
+    #[tokio::test]
+    async fn repeated_shutdown_releases_resources_once() {
+        let (fake, state) = FakeProvider::new("fake");
+        let h = harness(vec![boxed(fake)], options());
+
+        h.host.shutdown_providers().await.expect("第一次收尾应成功");
+        h.host.shutdown_providers().await.expect("重复收尾应复用结果");
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1, "provider.shutdown 只应调用一次");
+    }
+
+    /// 请求正常完成时写出的是一帧完整应答（不因新加的写静默而截断）。
+    #[tokio::test]
+    async fn completed_request_writes_one_complete_frame() {
+        let (fake, _state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        h.send(7, "native.call", json!({ "provider": "fake", "operation": "quick" })).await;
+        let reply = h.recv().await;
+        assert_eq!(reply.id, 7);
+        assert_eq!(reply.kind(), proto::FrameKind::Reply, "必须是一帧完整应答");
+        assert_eq!(reply.result.as_ref().expect("reply 应带 result")["operation"], json!("quick"));
+
+        h.close_stdin();
+        h.wait_runner().await.expect("正常 EOF 应干净退出");
+    }
+
+    /// 一个请求 panic 不得影响其它 provider 的请求，且它自己要有明确结局。
+    #[tokio::test]
+    async fn panicking_request_does_not_break_other_providers() {
+        let (boom, _) = FakeProvider::new("boom");
+        let (ok, _) = FakeProvider::new("ok");
+        let mut h = harness(vec![boxed(boom), boxed(ok)], options());
+
+        h.send(1, "native.call", json!({ "provider": "boom", "operation": "panic" })).await;
+        h.send(2, "native.call", json!({ "provider": "ok", "operation": "quick" })).await;
+
+        for _ in 0..2 {
+            let frame = h.recv().await;
+            match frame.id {
+                1 => assert!(frame.error.is_some(), "panic 的请求必须收到明确错误帧"),
+                2 => assert!(frame.error.is_none(), "另一个 provider 必须不受影响：{:?}", frame.error),
+                other => panic!("收到意外 id {other}"),
+            }
+        }
+
+        h.close_stdin();
+        let _ = h.wait_runner().await;
+    }
+
+    /// 协议错误（坏帧）同样要走完整收尾：provider 必须被关掉，且主循环以
+    /// 错误结束（让网关重启我们，而不是当成正常退出）。
+    #[tokio::test]
+    async fn protocol_error_still_drains_and_closes_providers() {
+        use tokio::io::AsyncWriteExt;
+
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        {
+            let stdin = h.stdin.as_mut().expect("stdin 应仍然打开");
+            stdin.write_all(b"not-a-frame\n").await.expect("坏帧应能写入");
+            stdin.flush().await.expect("应能 flush");
+        }
+
+        let error = h.wait_runner().await.expect_err("协议错误必须让主循环以错误收尾");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1, "协议错误也必须关掉 provider");
+    }
+
+    /// `shutdown` 请求：应答必须先完整写出，退出动作才被触发。
+    ///
+    /// 这里装的退出钩子不杀进程 —— 否则这条测试会把它自己带走。能读到应答
+    /// 本身就证明「退出发生在应答之后」：若退出先行，`write` 会被 exiting
+    /// 拒掉，测试只能读到 EOF。
+    #[tokio::test]
+    async fn shutdown_request_replies_before_process_exit() {
+        fn do_not_exit(_code: i32) {}
+
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(
+            vec![boxed(fake)],
+            ServeOptions { exit_process: Some(do_not_exit), ..options() },
+        );
+
+        h.send(9, proto::methods::gateway::SHUTDOWN, json!({})).await;
+        let reply = h.recv().await;
+        assert_eq!(reply.id, 9);
+        assert!(reply.error.is_none(), "shutdown 应答应成功：{:?}", reply.error);
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1);
+
+        h.close_stdin();
+        let _ = h.wait_runner().await;
+    }
+}
+
