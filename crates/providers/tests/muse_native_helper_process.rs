@@ -118,7 +118,8 @@ async fn exercise_helper_process(instance: usize) {
 
     // A valid account key reaches the read-only status operation; malformed
     // account identities must be rejected before any browser state is consulted.
-    for (index, account_id) in ["", " account-1", "account-1 ", "account/1", "account\n1", &"a".repeat(129)].into_iter().enumerate() {
+    let oversized_account = "a".repeat(129);
+    for (index, account_id) in ["", " account-1", "account-1 ", "account/1", "account\n1", oversized_account.as_str()].into_iter().enumerate() {
         let request_id = 20 + index as i64;
         send(
             &mut stdin,
