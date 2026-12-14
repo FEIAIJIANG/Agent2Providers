@@ -22,6 +22,10 @@ fn validate_request(prompt: &str, duration: u64, aspect: &str) -> Result<()> {
     Ok(())
 }
 
+fn has_valid_hatch_session(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|cookie| !cookie.trim().is_empty())
+}
+
 fn validate_task_id(value: Option<&Value>) -> Option<&str> {
     let value = value?.as_str()?;
     (!value.is_empty() && value == value.trim() && value.len() <= 128).then_some(value)
@@ -44,8 +48,8 @@ fn account_record() -> Result<Value> {
     }
     let cookies = record["secret"]["cookies"].as_object()
         .ok_or_else(|| Error::http(400, "Muse 账号缺少 Cookie 数据"))?;
-    if cookies.get("hatch_sess").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Err(Error::http(400, "Muse 账号缺少 hatch_sess"));
+    if !has_valid_hatch_session(cookies.get("hatch_sess")) {
+        return Err(Error::http(400, "Muse 账号缺少有效的 hatch_sess"));
     }
     Ok(record)
 }
@@ -516,6 +520,16 @@ mod tests {
         assert!(validate_video_signature("video/mp4", b"1234ftyp").is_err());
         assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
+    }
+
+    #[test]
+    fn hatch_session_cookie_must_be_nonempty_text() {
+        assert!(has_valid_hatch_session(Some(&json!("session-cookie"))));
+        assert!(!has_valid_hatch_session(None));
+        assert!(!has_valid_hatch_session(Some(&json!(null))));
+        assert!(!has_valid_hatch_session(Some(&json!(123))));
+        assert!(!has_valid_hatch_session(Some(&json!(""))));
+        assert!(!has_valid_hatch_session(Some(&json!("   "))));
     }
 
     #[test]
