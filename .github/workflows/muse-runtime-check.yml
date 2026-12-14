@@ -72,5 +72,7 @@ jobs:
         env:
           MUSE_REQUIRE_CHROMIUM_TEST: "1"
         run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
+      - name: Verify isolated native helper process protocol lifecycle
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime --test muse_native_helper_process -- --nocapture
       - name: Check full provider package
         run: cargo check -p agent2api-providers
