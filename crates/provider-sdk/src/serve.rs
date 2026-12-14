@@ -140,6 +140,15 @@ pub(crate) struct Serve {
     running: Mutex<HashMap<i64, Running>>,
     /// 正在关闭（不再接受新请求）。
     closing: AtomicBool,
+    /// 派发闸门：把「判 `closing`」与「计入在途」做成一个原子动作。
+    ///
+    /// ── 为什么必须是同一把锁 ──────────────────────────────────
+    /// 两者分开做会留下一个致命的窗口：读循环刚判断「还没关闭」、
+    /// 收尾线程随即置位 `closing` 并读到 `inflight == 0` 开始拆 provider，
+    /// 那条请求这才登记（或根本没登记）并跑起来 —— 于是资源在它手里被拆掉。
+    /// 临界区只有几行、绝不跨 await，所以用 `std::sync::Mutex` 而不是
+    /// 异步锁：`dispatch` 的这段判断不需要让出执行权。
+    gate: std::sync::Mutex<()>,
     cleanup: Mutex<Option<Result<(), String>>>,
     /// 在途请求数：已派发、还没结束的业务 task。
     ///
@@ -205,6 +214,7 @@ impl Serve {
             options,
             running: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            gate: std::sync::Mutex::new(()),
             cleanup: Mutex::new(None),
             inflight: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
@@ -278,19 +288,41 @@ impl Serve {
         let _ = self.write(frame).await;
     }
 
+    /// 为一条业务请求登记在途；关闭已开始则返回 `None`（调用方应回错误帧）。
+    ///
+    /// 与 [`Serve::begin_closing`] 共用同一把闸门，因此不存在「判完关闭才
+    /// 开始跑」的漏网请求：要么它先登记（收尾方一定能等到它），要么收尾方
+    /// 先关闸（它被拒绝，根本不会碰 provider）。
+    fn admit(self: &Arc<Self>) -> Option<InflightGuard> {
+        let _gate = self.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        Some(InflightGuard { host: self.clone() })
+    }
+
+    /// 关闸：此后不再登记新的在途请求。
+    fn begin_closing(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.closing.store(true, Ordering::Release);
+    }
+
     /// 收尾：停止收新请求 → 取消流式 → 叫醒回调等待者 → 等在途结束 →
     /// 关 provider。**重复调用安全**（第二次直接复用第一次的结果）。
     ///
     /// ── 顺序为什么是这个顺序（改之前读完）────────────────────────
-    /// 1. 先置 `closing`：读循环据此回「正在关闭」，不再派发新 task。
+    /// 1. 关闸与在途登记互斥（[`Serve::begin_closing`]）：读循环不再能派发，
+    ///    且此后不存在「没被计入又真的跑起来」的请求。
     /// 2. 取消所有在途流式调用：它们本就设计成可取消，会在下一个 await 点
     ///    收尾并回 ABORTED，写帧本身是独立 task，取消不会留半行 JSON。
     /// 3. `fail_pending`：这是让「在途控制面请求」自己结束的关键。它们是
     ///    `native_call` 这类不可抢占的调用，正卡在等网关回调（`store.get`）。
     ///    不 abort 它，而是让它等的那条 oneshot 立刻返回错误 —— 业务代码
     ///    沿正常路径 unwind，然后照常回一帧错误应答。
-    /// 4. 等在途计数归零（有宽限）：此时**没有**任何请求还在用 provider。
-    /// 5. 最后才 `provider.shutdown()`：浏览器与连接池不会在别人手里被拆。
+    /// 4. 等在途计数归零（有宽限）。**归零是关 provider 的唯一前提**。
+    /// 5. 只有第 4 步成功才 `provider.shutdown()`；宽限到期就跳过并返回错误，
+    ///    绝不允许「请求还在用、资源已被拆」。
     async fn shutdown_providers(&self) -> Result<(), String> {
         let mut cleanup = self.cleanup.lock().await;
         if let Some(result) = cleanup.as_ref() {
@@ -298,24 +330,47 @@ impl Serve {
             // 资源早已释放完，不会重复释放、也不会重复调 provider.shutdown。
             return result.clone();
         }
-        self.closing.store(true, Ordering::Release);
+        // 关闸与在途登记互斥，之后 `drain_inflight` 读到的就是最终计数。
+        self.begin_closing();
         for running in self.running.lock().await.values() {
             running.cancel.cancel();
         }
         self.fail_pending("插件宿主正在关闭，未收到网关应答").await;
+
+        // ── 宽限到期：宁可少释放，也绝不并发拆资源 ────────────────
+        // 走到这里说明仍有请求在跑。它们可能正握着浏览器 / 连接池，
+        // 此时 `provider.shutdown()` 会把资源从它们手里抽走 —— 轻则请求
+        // 拿到半截结果，重则在 Chromium 上触发「关掉的上下文又被使用」。
+        //
+        // 因此**直接返回错误并跳过 provider.shutdown()**：
+        //   · 不做无条件 abort：Tokio 的取消只在 await 点生效，一个停在
+        //     `spawn_blocking` 里的业务根本收不到它；把「取消成功」当成
+        //     「资源已释放」的前提是不成立的。而且 drop 掉 Future 并不等于
+        //     provider 放掉了浏览器，它只是没人再 poll 了。
+        //   · 不写 `cleanup`：等这些请求结束后再调一次，仍能正常收尾。
+        //     缓存成「已完成」会让泄漏变成永久状态。
+        //   · 错误原样返回给调用方，由它决定是退出进程还是稍后重试。
         if !self.drain_inflight().await {
-            // 宽限到了也必须继续：永久等下去比资源晚释放更糟（网关重启
-            // Helper 时会一直等到自己超时）。留下可诊断的记录而不是静默。
-            eprintln!(
-                "provider host: 关闭宽限 {:?} 内仍有 {} 个在途请求未结束，继续收尾",
+            let stuck = self.inflight.load(Ordering::Acquire);
+            let message = format!(
+                "关闭宽限 {:?} 到期，仍有 {stuck} 个在途请求未结束；\
+                 为避免与在途请求并发使用 Provider 资源，已跳过 provider.shutdown()",
                 self.shutdown_grace,
-                self.inflight.load(Ordering::Acquire),
             );
+            eprintln!("provider host: {message}");
+            return Err(message);
         }
-        let mut result = Ok(());
+
+        // 此刻在途为 0（且不会再增加），可以安全地关掉 provider。
+        let mut failures: Vec<String> = Vec::new();
         for provider in &self.providers {
-            if let Err(error) = provider.shutdown().await { if result.is_ok() { result = Err(error); } }
+            if let Err(error) = provider.shutdown().await {
+                // 逐个收集而不是「只留第一个」：一个 provider 关闭失败不该
+                // 让后面几个的失败原因消失 —— 那些原因正是排障要看的。
+                failures.push(error);
+            }
         }
+        let result = if failures.is_empty() { Ok(()) } else { Err(failures.join("；")) };
         *cleanup = Some(result.clone());
         result
     }
@@ -419,20 +474,9 @@ impl Serve {
         loop {
             match proto::read_frame(reader).await {
                 Ok(Some(frame)) => match frame.kind() {
-                    proto::FrameKind::Request => {
-                        if self.closing.load(Ordering::Acquire) {
-                            self.reply_err(
-                                frame.id,
-                                proto::WireError::with_code(
-                                    "正在关闭",
-                                    proto::WireError::INTERNAL,
-                                ),
-                            )
-                            .await;
-                        } else {
-                            self.dispatch(frame);
-                        }
-                    }
+                    // 关闭判定挪进 `dispatch`：它要在同一把闸门里完成
+                    // 「判关闭 + 计入在途」，见 `Serve::admit`。
+                    proto::FrameKind::Request => self.dispatch(frame).await,
                     proto::FrameKind::Reply | proto::FrameKind::Error => self.settle(frame).await,
                     // 网关不会给插件发流式中间帧；忽略而不是报错，
                     // 免得一个多余的帧把整个宿主判死。
@@ -451,10 +495,36 @@ impl Serve {
     }
 
     /// 派发一个请求到独立 task。
-    fn dispatch(self: &Arc<Self>, frame: proto::Frame) {
+    ///
+    /// 返回前一定会完成「关闭判定 + 在途登记」这一对动作（见 [`Serve::admit`]），
+    /// 所以调用方不必、也不该再自己判一次 `closing` —— 两处判断之间的窗口
+    /// 正是「请求已经跑起来、但没被计入在途」的来源。
+    async fn dispatch(self: &Arc<Self>, frame: proto::Frame) {
         let Some(method) = frame.method.clone() else { return };
         let id = frame.id;
         let params = frame.params.clone().unwrap_or(Value::Null);
+
+        // ── SHUTDOWN 为什么既不计数也不被闸门拒绝 ────────────────
+        // 它是收尾的发起者：计入在途的话，「等排空」就成了自己等自己。
+        // 关闭进行中再收到一条 shutdown 也必须能走通 —— 它会把已缓存的
+        // 结果（含失败原因）回给网关，而不是被一句「正在关闭」盖掉。
+        let tracked = method != proto::methods::gateway::SHUTDOWN;
+        let guard = if tracked {
+            match self.admit() {
+                Some(guard) => Some(guard),
+                None => {
+                    self.reply_err(
+                        id,
+                        proto::WireError::with_code("正在关闭", proto::WireError::INTERNAL),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let host = self.clone();
 
         // `abort` 与 `credit` 必须**立刻**处理，不能排队：
@@ -489,10 +559,7 @@ impl Serve {
         // ── SHUTDOWN 不计入在途 ────────────────────────────────
         // 它正是收尾的发起者。若把自己也计进去，「等排空」就变成自己等
         // 自己 —— 只能靠宽限超时才继续，白白多等一整个宽限。
-        let guard = (method != proto::methods::gateway::SHUTDOWN).then(|| {
-            self.inflight.fetch_add(1, Ordering::AcqRel);
-            InflightGuard { host: self.clone() }
-        });
+        // （`guard` 已在函数开头由 `admit` 给出。）
 
         tokio::spawn(async move {
             // 守卫留在这一层：内层业务 task 即使 panic 展开，计数仍会归零，
@@ -1232,6 +1299,10 @@ mod tests {
         entered: Notify,
         /// 放开闸门的通知。
         gate: Notify,
+        /// 业务退出的通知（`wait_idle` 用）。
+        idle: Notify,
+        /// 置位后 `shutdown()` 返回错误，用来验证错误不被吞掉。
+        shutdown_fails: AtomicBool,
     }
 
     impl FakeState {
@@ -1263,6 +1334,17 @@ mod tests {
                 notified.await;
             }
         }
+
+        /// 等到业务退出（`busy` 归 false）。
+        async fn wait_idle(&self) {
+            loop {
+                let notified = self.idle.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.busy.load(Ordering::Acquire) { return; }
+                notified.await;
+            }
+        }
     }
 
     struct FakeProvider {
@@ -1288,6 +1370,9 @@ mod tests {
                 if self.state.busy.load(Ordering::Acquire) {
                     self.state.shutdown_while_busy.store(true, Ordering::Release);
                 }
+                if self.state.shutdown_fails.load(Ordering::Acquire) {
+                    return Err("fake provider 关闭失败".to_string());
+                }
                 Ok(())
             })
         }
@@ -1304,6 +1389,7 @@ mod tests {
                         self.state.entered.notify_waiters();
                         self.state.wait_gate().await;
                         self.state.busy.store(false, Ordering::Release);
+                        self.state.idle.notify_waiters();
                         Ok(json!({ "operation": "hold" }))
                     }
                     // 真走一次网关回调：没有 fail_pending 时它会永久挂起。
@@ -1548,6 +1634,192 @@ mod tests {
 
         h.close_stdin();
         let _ = h.wait_runner().await;
+    }
+
+    // ── 宽限期边界：这一组是「绝不并发关 provider」的核心回归 ─────────
+
+    /// 宽限期内必须处于「等待」，不得提前关 provider。
+    #[tokio::test]
+    async fn grace_period_does_not_close_provider_early() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+        h.close_stdin();
+
+        // 宽限才刚开始：应该是「等」而不是「已经关了」。
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            state.shutdowns.load(Ordering::Acquire),
+            0,
+            "宽限期内不得提前关闭 provider"
+        );
+
+        state.open_gate();
+        let reply = h.recv().await;
+        assert!(reply.error.is_none(), "在途请求应正常完成：{:?}", reply.error);
+
+        h.wait_runner().await.expect("收尾应成功");
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1);
+        assert!(!state.shutdown_while_busy.load(Ordering::Acquire));
+    }
+
+    /// 宽限到期仍有请求：**跳过** provider.shutdown()，并如实报错。
+    ///
+    /// 旧实现在这里会继续 `provider.shutdown()` —— 请求正握着浏览器/连接池，
+    /// 资源被从它手里抽走。这条用例就是那个行为的回归。
+    #[tokio::test]
+    async fn grace_expiry_skips_provider_shutdown_instead_of_racing() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(
+            vec![boxed(fake)],
+            ServeOptions {
+                shutdown_grace: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+        );
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+        h.close_stdin();
+
+        // 闸门一直不放：宽限必然到期。
+        let error = h.wait_runner().await.expect_err("宽限到期必须报错，不能静默继续");
+        assert!(
+            error.to_string().contains("跳过 provider.shutdown"),
+            "错误里应说明跳过原因，实际：{error}"
+        );
+        assert_eq!(
+            state.shutdowns.load(Ordering::Acquire),
+            0,
+            "在途请求仍在跑时绝不能关 provider"
+        );
+        assert!(
+            !state.shutdown_while_busy.load(Ordering::Acquire),
+            "更不允许在业务忙时并发关闭"
+        );
+        assert!(state.busy.load(Ordering::Acquire), "请求此刻应仍在执行");
+
+        state.open_gate(); // 放行，别把任务悬在测试末尾
+    }
+
+    /// 宽限到期错过收尾后，请求结束再调一次必须能正常清理。
+    ///
+    /// 「跳过」不能变成永久状态：`cleanup` 不缓存这次失败，
+    /// 否则一次超时就把泄漏固定下来。
+    #[tokio::test]
+    async fn request_finishing_after_grace_allows_a_later_clean_shutdown() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(
+            vec![boxed(fake)],
+            ServeOptions {
+                shutdown_grace: Some(Duration::from_millis(80)),
+                ..Default::default()
+            },
+        );
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+        h.close_stdin();
+
+        assert!(h.wait_runner().await.is_err(), "第一次收尾应因宽限到期而失败");
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 0);
+
+        state.open_gate();
+        state.wait_idle().await;
+
+        h.host.shutdown_providers().await.expect("请求结束后应能补做收尾");
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1, "补做的收尾应真正执行一次");
+        assert!(
+            !state.shutdown_while_busy.load(Ordering::Acquire),
+            "补做时请求已结束，不得判定为并发关闭"
+        );
+    }
+
+    /// 永不结束的请求：连续多次收尾都不得关 provider。
+    #[tokio::test]
+    async fn never_ending_request_never_triggers_concurrent_shutdown() {
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(
+            vec![boxed(fake)],
+            ServeOptions {
+                shutdown_grace: Some(Duration::from_millis(60)),
+                ..Default::default()
+            },
+        );
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+
+        for round in 1..=2 {
+            let outcome = h.host.shutdown_providers().await;
+            assert!(outcome.is_err(), "第 {round} 次收尾应报错而不是硬关");
+            assert_eq!(
+                state.shutdowns.load(Ordering::Acquire),
+                0,
+                "第 {round} 次收尾后 provider 仍不得被关闭"
+            );
+        }
+        assert!(!state.shutdown_while_busy.load(Ordering::Acquire));
+
+        state.open_gate();
+        state.wait_idle().await;
+        h.close_stdin();
+        let _ = h.wait_runner().await;
+    }
+
+    /// shutdown 失败必须把原始错误交给调用方，且不重复关闭。
+    #[tokio::test]
+    async fn shutdown_failure_keeps_the_original_error() {
+        let (fake, state) = FakeProvider::new("fake");
+        state.shutdown_fails.store(true, Ordering::Release);
+        let h = harness(vec![boxed(fake)], options());
+
+        let error = h.host.shutdown_providers().await.expect_err("provider 关闭失败必须上报");
+        assert!(
+            error.contains("fake provider 关闭失败"),
+            "原始错误不得被吞：{error}"
+        );
+
+        let again = h.host.shutdown_providers().await.expect_err("重复调用应复用同一结果");
+        assert!(again.contains("fake provider 关闭失败"), "重复调用丢掉了错误原因：{again}");
+        assert_eq!(
+            state.shutdowns.load(Ordering::Acquire),
+            1,
+            "失败结果同样幂等：不得重复调用 provider.shutdown"
+        );
+    }
+
+    /// 协议错误入口也必须走「先等在途、再关 provider」的同一条安全路径。
+    #[tokio::test]
+    async fn protocol_error_with_in_flight_request_does_not_close_concurrently() {
+        use tokio::io::AsyncWriteExt;
+
+        let (fake, state) = FakeProvider::new("fake");
+        let mut h = harness(vec![boxed(fake)], options());
+
+        h.send(1, "native.call", json!({ "provider": "fake", "operation": "hold" })).await;
+        state.wait_entered().await;
+
+        {
+            let stdin = h.stdin.as_mut().expect("stdin 应仍然打开");
+            stdin.write_all(b"not-a-frame\n").await.expect("坏帧应能写入");
+            stdin.flush().await.expect("应能 flush");
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            state.shutdowns.load(Ordering::Acquire),
+            0,
+            "协议错误也必须先等在途请求结束"
+        );
+
+        state.open_gate();
+        let error = h.wait_runner().await.expect_err("协议错误应以错误收尾");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(state.shutdowns.load(Ordering::Acquire), 1);
+        assert!(!state.shutdown_while_busy.load(Ordering::Acquire));
     }
 }
 
