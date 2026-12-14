@@ -31,7 +31,7 @@ async fn start_helper() -> (Child, ChildStdin, BufReader<ChildStdout>) {
     let mut child = Command::new(executable)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("provider helper process should spawn");
