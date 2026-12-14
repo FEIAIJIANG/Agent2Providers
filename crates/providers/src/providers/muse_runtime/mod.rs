@@ -81,18 +81,18 @@ const PROFILE_DIR_REMOVE_PAUSE: Duration = Duration::from_millis(50);
 /// Chromium 进程这次是怎么结束的。
 ///
 /// 区分它们是因为对运维的含义完全不同：`CdpClosed` 说明 CDP 通路健康，
-/// `Killed` 说明每次关闭都要靠信号兜底（值得排查），
-/// `KillReportedErrorButExited` 说明只是撞上了「刚退出」的竞态。
+/// `Signalled` 说明每次关闭都要靠终止信号兜底（值得排查），
+/// `SignalFailedButExited` 说明只是撞上了「刚退出」的竞态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitPath {
     /// 调用前进程已退出（重复 stop / shutdown 走这里）。
     AlreadyExited,
     /// CDP `Browser.close` 生效，进程自行退出。
     CdpClosed,
-    /// CDP 失败或超时，由 `Child::kill` 兜底并回收。
-    Killed,
-    /// `kill` 报错，但复查确认进程已退出（多为刚退出的竞态，Unix 上是 ESRCH）。
-    KillReportedErrorButExited,
+    /// CDP 失败或超时，由终止信号兜底，随后有界等待回收。
+    Signalled,
+    /// 终止信号发送失败，但复查确认进程已退出（多为刚退出的竞态，Unix 上是 ESRCH）。
+    SignalFailedButExited,
 }
 
 impl ExitPath {
@@ -100,8 +100,8 @@ impl ExitPath {
         match self {
             Self::AlreadyExited => "already_exited",
             Self::CdpClosed => "cdp_closed",
-            Self::Killed => "killed",
-            Self::KillReportedErrorButExited => "kill_error_but_exited",
+            Self::Signalled => "signalled",
+            Self::SignalFailedButExited => "signal_failed_but_exited",
         }
     }
 }
@@ -130,15 +130,21 @@ impl BrowserStopReport {
 /// 可注入的进程控制。
 ///
 /// 真实实现是 [`tokio::process::Child`]；测试换成可编程替身，就能在不启动
-/// Chromium 的前提下确定性覆盖「CDP 不可达 / kill 失败 / 等待超时」这些在
-/// 真实浏览器上几乎无法复现的路径。
+/// Chromium 的前提下确定性覆盖「CDP 不可达 / 终止信号失败 / 等待超时」这些
+/// 在真实浏览器上几乎无法复现的路径。
+///
+/// 这里刻意把「发信号」与「等退出」拆成两个方法：**发送阶段不许等待**。
+/// `Child::kill()` 是 `start_kill()` + `wait()`，直接用它会让关闭流程在
+/// 有界等待之前就无限阻塞 —— 这正是要避免的形态。
 trait BrowserProcess {
     /// 进程是否已退出（非阻塞，不回收）。
     fn has_exited(&mut self) -> Result<bool, String>;
     /// 有界等待进程退出并回收；`Err` = 等待失败或超时。
     fn wait_exit<'a>(&'a mut self, limit: Duration) -> SendFuture<'a, ()>;
-    /// 发送终止信号并回收，避免留下僵尸进程。
-    fn kill<'a>(&'a mut self) -> SendFuture<'a, ()>;
+    /// 只发送终止信号，**不等进程退出**；`Err` = 信号没能发出。
+    ///
+    /// 是同步方法而不是 future：让「发送阶段阻塞」在类型层面就写不出来。
+    fn signal_terminate(&mut self) -> Result<(), String>;
 }
 
 impl BrowserProcess for Child {
@@ -160,13 +166,11 @@ impl BrowserProcess for Child {
         })
     }
 
-    fn kill<'a>(&'a mut self) -> SendFuture<'a, ()> {
-        Box::pin(async move {
-            // 只针对我们启动的那个直接子进程，不按进程名做全局清理。
-            Child::kill(self)
-                .await
-                .map_err(|error| format!("终止 Chromium 进程失败: {error}"))
-        })
+    fn signal_terminate(&mut self) -> Result<(), String> {
+        // `start_kill` 只投递信号（Windows: TerminateProcess，Ubuntu: SIGKILL），
+        // 不等待、不回收；回收统一交给有界的 `wait_exit`。
+        // 只针对我们启动的那个直接子进程，不按进程名做全局清理。
+        Child::start_kill(self).map_err(|error| format!("发送 Chromium 终止信号失败: {error}"))
     }
 }
 
@@ -178,17 +182,18 @@ fn describe(warnings: &[String]) -> String {
     }
 }
 
-/// Ask Chromium to close itself before killing the launcher process.
+/// Ask Chromium to close itself before signalling the launcher process.
 ///
-/// `Child::kill()` only terminates the browser launcher. Renderer and GPU
-/// helpers are separate processes; on Windows they can survive the launcher
-/// and keep the temporary profile locked. `Browser.close` is a fixed,
-/// allowlisted CDP operation that makes Chromium shut down its whole process
-/// tree on both Windows and Ubuntu. The final kill is only a fallback for a
-/// browser that no longer answers CDP.
+/// `start_kill()` only terminates the browser launcher, and it does not wait:
+/// renderer and GPU helpers are separate processes, so on Windows they can
+/// survive the launcher and keep the temporary profile locked. `Browser.close`
+/// is a fixed, allowlisted CDP operation that makes Chromium shut down its
+/// whole process tree on both Windows and Ubuntu. The final signal is only a
+/// fallback for a browser that no longer answers CDP, and the reap that
+/// follows it is bounded by `exit_grace`.
 ///
-/// 返回 `Err` 的唯一含义是**进程没能确认退出**（kill 失败且仍在运行，或
-/// kill 之后仍等不到退出）。这种情况绝不能当成清理成功。
+/// 返回 `Err` 的唯一含义是**进程没能确认退出**（终止信号发不出去且仍在运行，
+/// 或信号发出后仍等不到退出）。这种情况绝不能当成清理成功。
 async fn terminate_browser<P>(
     process: &mut P,
     close: SendFuture<'_, Value>,
@@ -201,7 +206,7 @@ where
     let mut warnings = Vec::new();
 
     match process.has_exited() {
-        // 已经退出：不碰 CDP、不重复 kill —— 重复 stop / shutdown 必须幂等。
+        // 已经退出：不碰 CDP、不重复发信号 —— 重复 stop / shutdown 必须幂等。
         Ok(true) => return Ok(BrowserStopReport { exit_path: ExitPath::AlreadyExited, warnings }),
         Ok(false) => {}
         // 状态未知：按「可能还活着」处理，继续走关闭流程。
@@ -212,10 +217,10 @@ where
     match tokio::time::timeout(cdp_grace, close).await {
         Ok(Ok(_)) => cdp_closed = true,
         Ok(Err(message)) => {
-            warnings.push(format!("CDP Browser.close 失败，改用进程终止兜底: {message}"));
+            warnings.push(format!("CDP Browser.close 失败，改用终止信号兜底: {message}"));
         }
         Err(_) => warnings.push(format!(
-            "CDP Browser.close 在 {}ms 内未返回，改用进程终止兜底",
+            "CDP Browser.close 在 {}ms 内未返回，改用终止信号兜底",
             cdp_grace.as_millis()
         )),
     }
@@ -223,21 +228,23 @@ where
     if cdp_closed {
         match process.wait_exit(exit_grace).await {
             Ok(()) => return Ok(BrowserStopReport { exit_path: ExitPath::CdpClosed, warnings }),
-            // Browser.close 已应答但进程没退：不能等下去，转 kill 兜底。
+            // Browser.close 已应答但进程没退：不能在这里死等，转终止信号兜底。
             Err(message) => {
                 warnings.push(format!("Browser.close 已返回但进程未退出: {message}"));
             }
         }
     }
 
-    if let Err(message) = process.kill().await {
-        // kill 报错最常见的原因是进程恰好已经退出（Unix 上是 ESRCH）。
-        // 先复查再定性，否则会把「正常结束」误报成「terminate 失败」。
+    // 发送阶段只投递信号，不等待：`Child::kill()` 那种「发信号 + 无界 wait」
+    // 会让整个关闭流程在下面的有界等待之前就无限阻塞。
+    if let Err(message) = process.signal_terminate() {
+        // 信号发不出去最常见的原因是进程恰好已经退出（Unix 上是 ESRCH）。
+        // 先复查再定性，否则会把「正常结束」误报成「终止失败」。
         return match process.has_exited() {
             Ok(true) => {
                 warnings.push(format!("{message}（复查确认进程已退出）"));
                 Ok(BrowserStopReport {
-                    exit_path: ExitPath::KillReportedErrorButExited,
+                    exit_path: ExitPath::SignalFailedButExited,
                     warnings,
                 })
             }
@@ -253,7 +260,7 @@ where
     }
 
     match process.wait_exit(exit_grace).await {
-        Ok(()) => Ok(BrowserStopReport { exit_path: ExitPath::Killed, warnings }),
+        Ok(()) => Ok(BrowserStopReport { exit_path: ExitPath::Signalled, warnings }),
         Err(message) => Err(format!(
             "已发出终止信号，但进程未在 {}ms 内回收: {message}。诊断: {}",
             exit_grace.as_millis(),
@@ -306,16 +313,36 @@ where
     Ok(report)
 }
 
-/// 启动失败时回收半启动的浏览器：kill 兜底 → 有界等待 → 确认退出后才删目录。
+/// 启动失败时回收半启动的浏览器：终止信号兜底 → 有界等待 → 确认退出后才删目录。
 /// 返回值是给调用方拼错误串用的，附带清理是否成功。
-async fn abandon_failed_launch(child: &mut Child, profile_dir: &Path, reason: &str) -> String {
+///
+/// 与正常关闭共用 [`shutdown_browser`]，因此同样是「发送不等待、等待有上限」。
+async fn abandon_failed_launch<P>(
+    child: &mut P, profile_dir: &Path, reason: &str,
+) -> String
+where
+    P: BrowserProcess + ?Sized,
+{
     // 启动阶段拿不到 CDP 端口（DevToolsActivePort 还没写出来），用一个必然
-    // 失败的 close 让统一收尾走 kill 兜底，避免复制第二份清理逻辑。
+    // 失败的 close 让统一收尾走终止信号兜底，避免复制第二份清理逻辑。
     let close: SendFuture<'_, Value> = Box::pin(async { Err("启动阶段尚无 CDP 端点".to_string()) });
     match shutdown_browser(child, profile_dir, close, CDP_CLOSE_GRACE, PROCESS_EXIT_GRACE).await {
         Ok(report) => format!("{reason}（进程已回收: {}）", report.summary()),
         Err(message) => format!("{reason}；清理未完成: {message}"),
     }
+}
+
+/// 关闭成功才从槽位释放 runtime；失败必须保留句柄。
+///
+/// 丢掉句柄就再也没法重试：进程可能变孤儿，profile 目录也会永久残留。
+/// 因此「成功才 `take`」是一条硬规则，而不是散落在各个提前 return 里。
+fn release_after_stop<T>(
+    slot: &mut Option<T>, outcome: Result<BrowserStopReport, String>,
+) -> Result<BrowserStopReport, String> {
+    if outcome.is_ok() {
+        let _ = slot.take();
+    }
+    outcome
 }
 
 impl BrowserRuntime {
@@ -999,10 +1026,12 @@ async fn dispose_context(browser: &Mutex<Option<BrowserRuntime>>, account_key: &
 /// stop / shutdown 会继续尝试（重复调用因此是幂等的）。
 async fn stop_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value, String> {
     let mut slot = browser.lock().await;
-    let Some(runtime) = slot.as_mut() else {
+    if slot.is_none() {
         return Ok(json!({ "running": false, "stopped": false }));
-    };
-    let report = match runtime.stop().await {
+    }
+    // 借用只在求值这一句里；`release_after_stop` 还要可变借用槽位。
+    let outcome = slot.as_mut().expect("上面已确认存在").stop().await;
+    let report = match release_after_stop(&mut slot, outcome) {
         Ok(report) => report,
         Err(message) => {
             eprintln!("muse runtime: Chromium 未能确认关闭，保留 runtime 以便重试: {message}");
@@ -1012,7 +1041,6 @@ async fn stop_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value, 
     if !report.warnings.is_empty() {
         eprintln!("muse runtime: Chromium 已关闭但需关注（{}）", report.summary());
     }
-    let _ = slot.take();
     Ok(json!({
         "running": false,
         "stopped": true,
@@ -1532,7 +1560,7 @@ mod tests {
     // ── 关闭路径的确定性测试 ────────────────────────────────────
     //
     // 这些用例完全不启动浏览器：进程控制走 `FakeProcess`，CDP 关闭是一个
-    // 注入的 future。因此「CDP 不可达」「kill 失败」「等待超时」这些在真实
+    // 注入的 future。因此「CDP 不可达」「终止信号失败」「等待超时」这些在真实
     // Chromium 上无法稳定复现的路径都能确定性覆盖。
 
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1542,16 +1570,23 @@ mod tests {
     const TEST_GRACE: Duration = Duration::from_millis(50);
 
     /// 脚本化的进程替身。
+    ///
+    /// 「发信号」与「等退出」刻意分开计数：`signals` 只会被
+    /// [`BrowserProcess::signal_terminate`] 增加，`waits` 只会被
+    /// [`BrowserProcess::wait_exit`] 增加，因此测试可以直接断言
+    /// 「发送阶段从不等待」这条约束。
     #[derive(Default)]
     struct FakeProcess {
         exited: bool,
-        /// `kill` 是否失败。
-        kill_fails: bool,
-        /// `kill` 报错但进程其实已经退出（模拟「恰好刚退」的竞态）。
-        exit_when_kill_fails: bool,
+        /// 终止信号是否发送失败。
+        signal_fails: bool,
+        /// 信号发送失败但进程其实已经退出（模拟「恰好刚退」的竞态）。
+        exit_when_signal_fails: bool,
         /// 前 N 次 `wait_exit` 返回超时。
         wait_timeouts: u32,
-        kills: u32,
+        /// `has_exited` 是否失败（模拟无法查询进程状态）。
+        status_fails: bool,
+        signals: u32,
         waits: u32,
     }
 
@@ -1569,7 +1604,12 @@ mod tests {
     }
 
     impl BrowserProcess for FakeProcess {
-        fn has_exited(&mut self) -> Result<bool, String> { Ok(self.exited) }
+        fn has_exited(&mut self) -> Result<bool, String> {
+            if self.status_fails {
+                return Err("无法查询 Chromium 进程状态（测试）".to_string());
+            }
+            Ok(self.exited)
+        }
 
         fn wait_exit<'a>(&'a mut self, _limit: Duration) -> SendFuture<'a, ()> {
             Box::pin(async move {
@@ -1583,16 +1623,14 @@ mod tests {
             })
         }
 
-        fn kill<'a>(&'a mut self) -> SendFuture<'a, ()> {
-            Box::pin(async move {
-                self.kills += 1;
-                if self.kill_fails {
-                    if self.exit_when_kill_fails { self.exited = true; }
-                    return Err("终止 Chromium 进程失败（测试）".to_string());
-                }
-                self.exited = true;
-                Ok(())
-            })
+        fn signal_terminate(&mut self) -> Result<(), String> {
+            self.signals += 1;
+            if self.signal_fails {
+                if self.exit_when_signal_fails { self.exited = true; }
+                return Err("发送 Chromium 终止信号失败（测试）".to_string());
+            }
+            // 与真实实现一致：只投递信号，退出要等 `wait_exit` 观察。
+            Ok(())
         }
     }
 
@@ -1617,7 +1655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cdp_close_reclaims_process_without_killing() {
+    async fn cdp_close_reclaims_process_without_a_signal() {
         let profile = TempProfile::new("cdp-ok");
         let mut process = FakeProcess::running();
         let report = shutdown_browser(
@@ -1629,13 +1667,17 @@ mod tests {
         ).await.expect("Browser.close 正常时必须成功");
 
         assert_eq!(report.exit_path, ExitPath::CdpClosed);
-        assert_eq!(process.kills, 0, "CDP 已经关掉浏览器时不该再发 kill");
+        assert_eq!(process.signals, 0, "CDP 已经关掉浏览器时不该再发终止信号");
+        assert_eq!(process.waits, 1, "CDP 关闭后仍要有界等待确认退出");
         assert!(report.warnings.is_empty(), "正常路径不该有告警：{:?}", report.warnings);
         assert!(!profile.0.exists(), "确认进程退出后必须删除临时 profile");
     }
 
+    /// CDP 失败 → 发终止信号 → 有界等待成功回收。
+    ///
+    /// 同时覆盖「信号发送成功、进程在期限内退出」这条必测路径。
     #[tokio::test]
-    async fn cdp_failure_falls_back_to_kill() {
+    async fn cdp_failure_falls_back_to_signal() {
         let profile = TempProfile::new("cdp-fail");
         let mut process = FakeProcess::running();
         let report = shutdown_browser(
@@ -1644,10 +1686,11 @@ mod tests {
             Box::pin(async { Err("无法连接本机 Chromium DevTools".to_string()) }),
             TEST_GRACE,
             TEST_GRACE,
-        ).await.expect("CDP 失败应转 kill 兜底并成功回收");
+        ).await.expect("CDP 失败应转终止信号兜底并成功回收");
 
-        assert_eq!(report.exit_path, ExitPath::Killed);
-        assert_eq!(process.kills, 1, "CDP 失败必须落到 kill 兜底");
+        assert_eq!(report.exit_path, ExitPath::Signalled);
+        assert_eq!(process.signals, 1, "CDP 失败必须落到终止信号兜底");
+        assert_eq!(process.waits, 1, "发信号之后必须只有一次有界等待");
         assert!(
             report.warnings.iter().any(|item| item.contains("CDP Browser.close 失败")),
             "CDP 失败原因必须留在诊断里：{:?}", report.warnings
@@ -1656,7 +1699,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cdp_timeout_falls_back_to_kill() {
+    async fn cdp_timeout_falls_back_to_signal() {
         let profile = TempProfile::new("cdp-timeout");
         let mut process = FakeProcess::running();
         let report = shutdown_browser(
@@ -1669,10 +1712,10 @@ mod tests {
             }),
             Duration::from_millis(20),
             TEST_GRACE,
-        ).await.expect("CDP 超时应转 kill 兜底");
+        ).await.expect("CDP 超时应转终止信号兜底");
 
-        assert_eq!(report.exit_path, ExitPath::Killed);
-        assert_eq!(process.kills, 1);
+        assert_eq!(report.exit_path, ExitPath::Signalled);
+        assert_eq!(process.signals, 1);
         assert!(
             report.warnings.iter().any(|item| item.contains("未返回")),
             "CDP 超时必须在诊断里可见：{:?}", report.warnings
@@ -1680,10 +1723,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_close_reply_without_exit_is_escalated_to_kill() {
+    async fn browser_close_reply_without_exit_is_escalated_to_signal() {
         let profile = TempProfile::new("cdp-no-exit");
         let mut process = FakeProcess::running();
-        // 第一次等待（Browser.close 之后）超时，第二次（kill 之后）成功。
+        // 第一次等待（Browser.close 之后）超时，第二次（发信号之后）成功。
         process.wait_timeouts = 1;
         let report = shutdown_browser(
             &mut process,
@@ -1691,74 +1734,87 @@ mod tests {
             Box::pin(async { Ok(json!({})) }),
             TEST_GRACE,
             TEST_GRACE,
-        ).await.expect("Browser.close 应答但进程不退时必须由 kill 收尾");
+        ).await.expect("Browser.close 应答但进程不退时必须由终止信号收尾");
 
-        assert_eq!(report.exit_path, ExitPath::Killed);
-        assert_eq!(process.kills, 1);
+        assert_eq!(report.exit_path, ExitPath::Signalled);
+        assert_eq!(process.signals, 1);
+        assert_eq!(process.waits, 2, "一次给 Browser.close，一次给终止信号，都必须有界");
         assert!(
             report.warnings.iter().any(|item| item.contains("Browser.close 已返回但进程未退出")),
             "「应答了但没退」必须与「CDP 失败」区分开：{:?}", report.warnings
         );
     }
 
+    /// 信号发送失败 + 进程仍在运行 → 明确错误，绝不报清理成功。
     #[tokio::test]
-    async fn kill_failure_while_process_runs_is_reported_and_keeps_profile() {
-        let profile = TempProfile::new("kill-fail");
+    async fn signal_failure_while_process_runs_is_reported_and_keeps_profile() {
+        let profile = TempProfile::new("signal-fail");
         let mut process = FakeProcess::running();
-        process.kill_fails = true;
+        process.signal_fails = true;
         let error = shutdown_browser(
             &mut process,
             &profile.0,
             Box::pin(async { Err("无法连接本机 Chromium DevTools".to_string()) }),
             TEST_GRACE,
             TEST_GRACE,
-        ).await.expect_err("kill 失败且进程仍在时必须报错，不能报清理成功");
+        ).await.expect_err("信号失败且进程仍在时必须报错，不能报清理成功");
 
         assert!(error.contains("仍在运行"), "错误应说明进程仍在运行：{error}");
+        assert_eq!(process.signals, 1);
+        assert_eq!(process.waits, 0, "信号没发出去就不该再去等退出");
         assert!(
             profile.0.exists(),
             "进程未确认退出时不能删 profile（Windows 上会失败并留下半删目录）"
         );
     }
 
+    /// 信号发送失败但进程其实已经退出：复查后按「已退出」处理，不误报失败。
     #[tokio::test]
-    async fn kill_error_after_self_exit_is_not_a_failure() {
-        let profile = TempProfile::new("kill-race");
+    async fn signal_failure_after_self_exit_is_not_a_failure() {
+        let profile = TempProfile::new("signal-race");
         let mut process = FakeProcess::running();
-        process.kill_fails = true;
-        process.exit_when_kill_fails = true;
+        process.signal_fails = true;
+        process.exit_when_signal_fails = true;
         let report = shutdown_browser(
             &mut process,
             &profile.0,
             Box::pin(async { Err("CDP 不可达".to_string()) }),
             TEST_GRACE,
             TEST_GRACE,
-        ).await.expect("kill 报错但进程已退出时不应误报失败");
+        ).await.expect("信号报错但进程已退出时不应误报失败");
 
-        assert_eq!(report.exit_path, ExitPath::KillReportedErrorButExited);
+        assert_eq!(report.exit_path, ExitPath::SignalFailedButExited);
         assert!(!profile.0.exists(), "进程确实已退出，profile 应被清掉");
     }
 
+    /// 信号发送成功但进程在期限内没退出：报错 + 保留 profile，且**必须按时返回**。
     #[tokio::test]
-    async fn wait_timeout_after_kill_is_reported_and_keeps_profile() {
+    async fn signal_sent_but_exit_wait_times_out_is_reported_and_keeps_profile() {
         let profile = TempProfile::new("wait-timeout");
         let mut process = FakeProcess::running();
         process.wait_timeouts = 1;
+        let started = tokio::time::Instant::now();
         let error = shutdown_browser(
             &mut process,
             &profile.0,
             Box::pin(async { Err("CDP 不可达".to_string()) }),
             TEST_GRACE,
             TEST_GRACE,
-        ).await.expect_err("kill 之后等不到退出必须报错");
+        ).await.expect_err("发出信号后等不到退出必须报错");
+        let elapsed = started.elapsed();
 
         assert!(error.contains("未在"), "错误应说明回收超时：{error}");
-        assert_eq!(process.kills, 1);
+        assert_eq!(process.signals, 1);
+        assert_eq!(process.waits, 1);
         assert!(profile.0.exists(), "回收未确认时不能删 profile");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "等待必须有界；实际耗时 {elapsed:?}"
+        );
     }
 
     #[tokio::test]
-    async fn already_exited_process_skips_cdp_and_kill_and_stays_idempotent() {
+    async fn already_exited_process_skips_cdp_and_signal_and_stays_idempotent() {
         let profile = TempProfile::new("idempotent");
         let mut process = FakeProcess::exited();
         let polled = Arc::new(AtomicBool::new(false));
@@ -1777,7 +1833,7 @@ mod tests {
 
         assert_eq!(report.exit_path, ExitPath::AlreadyExited);
         assert!(!polled.load(Ordering::SeqCst), "进程已退出时不该再去碰 CDP");
-        assert_eq!(process.kills, 0, "进程已退出时不该再 kill");
+        assert_eq!(process.signals, 0, "进程已退出时不该再发终止信号");
         assert!(!profile.0.exists());
 
         // 第二次 stop：目录已不存在，也必须成功（不能因重复清理而报错）。
@@ -1789,7 +1845,7 @@ mod tests {
             TEST_GRACE,
         ).await.expect("重复 stop 必须幂等");
         assert_eq!(second.exit_path, ExitPath::AlreadyExited);
-        assert_eq!(process.kills, 0);
+        assert_eq!(process.signals, 0);
     }
 
     #[tokio::test]
@@ -1828,5 +1884,114 @@ mod tests {
         }
         let provider = MuseRuntimeProvider::default();
         provider.shutdown().await.expect("没有浏览器在跑时 Provider shutdown 必须成功");
+    }
+
+    /// CDP 挂住 + 进程也不退：整条关闭流程仍必须在宽限内返回。
+    ///
+    /// 这是本轮的核心回归 —— 旧的 `Child::kill().await` 会在发送阶段无界等待，
+    /// 后面那个有界 `wait_exit` 根本轮不到执行。
+    #[tokio::test]
+    async fn shutdown_returns_within_grace_when_nothing_cooperates() {
+        let profile = TempProfile::new("bounded");
+        let mut process = FakeProcess::running();
+        process.wait_timeouts = u32::MAX; // 永远等不到退出
+
+        let started = tokio::time::Instant::now();
+        let error = shutdown_browser(
+            &mut process,
+            &profile.0,
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(json!({}))
+            }),
+            Duration::from_millis(20),
+            TEST_GRACE,
+        ).await.expect_err("什么资源都不配合时必须报错");
+        let elapsed = started.elapsed();
+
+        assert!(error.contains("未在"), "错误应说明回收超时：{error}");
+        assert_eq!(process.signals, 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "整条关闭流程必须有界；实际耗时 {elapsed:?}"
+        );
+        assert!(profile.0.exists(), "未确认退出时不能删 profile");
+    }
+
+    /// 启动失败清理与正常关闭共用同一套有界终止：成功路径要回收进程并删目录。
+    #[tokio::test]
+    async fn launch_failure_cleanup_is_bounded_and_removes_profile() {
+        let profile = TempProfile::new("launch-cleanup");
+        let mut process = FakeProcess::running();
+
+        let started = tokio::time::Instant::now();
+        let message = abandon_failed_launch(&mut process, &profile.0, "等待 Chromium 启动超时").await;
+        let elapsed = started.elapsed();
+
+        assert!(message.contains("进程已回收"), "成功清理必须如实说明：{message}");
+        assert!(message.contains(ExitPath::Signalled.as_str()), "应记录走了终止信号兜底：{message}");
+        assert_eq!(process.signals, 1, "启动失败清理也要发终止信号");
+        assert_eq!(process.waits, 1, "启动失败清理也必须有界等待");
+        assert!(!profile.0.exists(), "确认退出后才删目录");
+        assert!(elapsed < Duration::from_secs(2), "启动失败清理同样必须有界：{elapsed:?}");
+    }
+
+    /// 启动失败清理同样不能谎报：进程不退时保留目录并写明未完成。
+    #[tokio::test]
+    async fn launch_failure_cleanup_reports_incomplete_instead_of_success() {
+        let profile = TempProfile::new("launch-cleanup-fail");
+        let mut process = FakeProcess::running();
+        process.wait_timeouts = u32::MAX;
+
+        let started = tokio::time::Instant::now();
+        let message = abandon_failed_launch(&mut process, &profile.0, "Chromium 已启动但未能建立 DevTools 端点").await;
+        let elapsed = started.elapsed();
+
+        assert!(message.contains("清理未完成"), "必须说明清理未完成：{message}");
+        assert!(!message.contains("进程已回收"), "不得同时声称已回收：{message}");
+        assert!(profile.0.exists(), "进程未确认退出时目录必须保留");
+        assert!(elapsed < Duration::from_secs(2), "即使失败也必须有界返回：{elapsed:?}");
+    }
+
+    /// 无法确认进程状态时必须保守报错，不得假定已退出。
+    #[tokio::test]
+    async fn unknown_process_status_is_reported_conservatively() {
+        let profile = TempProfile::new("status-unknown");
+        let mut process = FakeProcess::running();
+        process.signal_fails = true;
+        process.status_fails = true;
+        let error = shutdown_browser(
+            &mut process,
+            &profile.0,
+            Box::pin(async { Err("CDP 不可达".to_string()) }),
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect_err("进程状态未知时不能认定资源已释放");
+
+        assert!(error.contains("无法确认进程状态"), "错误应说明状态未知：{error}");
+        assert_eq!(process.signals, 1);
+        assert_eq!(process.waits, 0, "状态都确认不了就不该再等");
+        assert!(profile.0.exists(), "状态未知时不能删 profile");
+    }
+
+    /// 关闭失败时不得丢弃 runtime 句柄：丢掉了就再也没法重试。
+    #[tokio::test]
+    async fn failed_shutdown_keeps_the_runtime_handle() {
+        let mut slot = Some(FakeProcess::running());
+
+        let error = release_after_stop(&mut slot, Err("发送 Chromium 终止信号失败".to_string()))
+            .expect_err("失败结果必须原样上抛");
+        assert!(error.contains("终止信号"));
+        assert!(slot.is_some(), "关闭失败时必须保留 runtime 句柄以便重试");
+
+        let report = release_after_stop(
+            &mut slot,
+            Ok(BrowserStopReport {
+                exit_path: ExitPath::Signalled,
+                warnings: Vec::new(),
+            }),
+        ).expect("成功结果应原样返回");
+        assert_eq!(report.exit_path, ExitPath::Signalled);
+        assert!(slot.is_none(), "只有确认关闭后才允许清空槽位");
     }
 }
