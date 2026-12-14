@@ -45,3 +45,36 @@ jobs:
           cache-on-failure: true
       - name: 锁定依赖全目标编译检查
         run: cargo check --locked --workspace --all-targets
+
+  # ── 为什么还要单独一个测试 job ────────────────────────────────
+  # 上面那个 job 只做 `cargo check`：它能证明「编得过」，但证明不了
+  # 「跑得对」。provider-sdk 的关闭顺序、provider-protocol 的有界读取、
+  # 以及 providers 的进程级故障注入（真实 stdin/stdout 子进程）全部只在
+  # `cargo test` 里被验证 —— 少了这一层，双平台验收表里的「SDK 单元测试」
+  # 与「Native Helper 测试」两行永远没有真实结果。
+  #
+  # 不指定用例、不排除任何测试：任何一条失败都该让门禁红。
+  # 进程级用例自带超时与 kill_on_drop，不会把 runner 挂住。
+  tests:
+    name: 双平台测试 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.88'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/providers -> ../../target
+          cache-on-failure: true
+      # 失败时仍要看到完整输出：进程级用例的断言信息是排障的唯一线索。
+      - name: workspace 全量测试
+        run: cargo test --locked --workspace -- --nocapture
+
