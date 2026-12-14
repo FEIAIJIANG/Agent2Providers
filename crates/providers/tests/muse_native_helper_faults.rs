@@ -128,18 +128,25 @@ async fn truncated_json_is_rejected_not_parsed_as_a_frame() {
     let _ = status; // fixture 输出半帧后正常退出即可，重点是读取端的判定。
 }
 
-/// 场景：Helper 输出超长且没有换行的数据。这是上一轮有界读取修复的
-/// 进程级回归：读取端必须在到达上限时立即失败，且**不依赖对端 EOF**
-/// （fixture 故意在写完后保持存活，若是无界 read_until 实现则会挂起直到超时）。
+/// 场景：Helper 输出超长且没有换行的数据。这是有界读取修复的进程级回归：
+/// 读取端必须在到达上限时立即失败，且**不依赖对端 EOF**（fixture 故意在写完后
+/// 保持存活，若是无界 `read_until` 实现则会挂起直到超时）。
+///
+/// ── 为什么注入 64 KiB 而不是用 128 MiB 的协议常量 ────────────────
+/// 两条路径是同一份代码，只差一个参数。用真实常量意味着这条测试要真写
+/// 128 MiB 进管道、读取端再堆同样大的缓冲（峰值几百 MB、数秒时间），却不多
+/// 验证任何东西；换成一个能压住 fixture 的小上限后，测试仍是「真进程 + 真管道
+/// + 真的在对端存活时失败」，代价降到几十 KB。
 #[tokio::test]
 async fn oversized_newline_free_output_fails_before_peer_eof() {
+    // fixture 写 256 KiB 且不换行，必须在 64 KiB 处被判超限。
+    const INJECTED_LIMIT: usize = 64 * 1024;
+
     let mut child = fixture_child("emit-oversized-no-newline");
     let stdout = child.stdout.take().expect("stdout 应被管接");
-    // 与 proto::frame::buffered 同容量，避免 8KB 默认容量让 128MiB 累积过慢。
-    let mut stdout = BufReader::with_capacity(1 << 20, stdout);
+    let mut stdout = BufReader::new(stdout);
 
-    // 用比 IO_TIMEOUT 更长的上限，确保"及时失败"确实发生，而不是等到超时。
-    let result = timeout(Duration::from_secs(30), proto::read_frame(&mut stdout))
+    let result = timeout(IO_TIMEOUT, proto::read_frame_with_limit(&mut stdout, INJECTED_LIMIT))
         .await
         .expect("超长无换行帧必须在对端仍存活时就失败，不得挂起到超时");
     let error = result.expect_err("超长无换行帧必须被拒绝");
@@ -148,14 +155,19 @@ async fn oversized_newline_free_output_fails_before_peer_eof() {
         std::io::ErrorKind::InvalidData,
         "超限应报 InvalidData，实际 {error}"
     );
+    assert!(
+        error.to_string().contains(&INJECTED_LIMIT.to_string()),
+        "错误里应写明被突破的上限，实际 {error}"
+    );
 
-    // 关键断言：读取端失败时 fixture 仍在运行（它写完会 sleep 60s），
-    // 证明失败不是靠对端关闭 stdout 触发的。
+    // 关键断言：读取端失败时 fixture 仍在运行，证明失败不是靠对端关闭 stdout
+    // 触发的（它写完还在 sleep）。
     assert!(
         matches!(child.try_wait(), Ok(None)),
         "读取端应在对端 EOF 之前就判定超限"
     );
     child.kill().await.expect("测试结束应能终止 fixture");
+    let _ = timeout(IO_TIMEOUT, child.wait()).await;
 }
 
 /// 场景：Helper stdout 写入失败（读取端关闭）。写入方应及时退出，
@@ -174,10 +186,15 @@ async fn stdout_write_failure_exits_cleanly() {
     assert!(status.success(), "写失败后应干净退出，实际 {status}");
 }
 
-/// 场景：Helper 处理请求期间被意外终止。测试端已发出请求并读到部分
-/// 交互后杀掉进程，验证真实进程被回收，且后续读取以 EOF / 错误收尾而非挂起。
+/// 场景：Helper 在服务一条请求时自己崩溃（读到请求后立即退出）。
+///
+/// ── 这条原来叫什么、为什么改名 ────────────────────────────────
+/// 它原先叫 `killed_mid_request_*`，但**测试从未 kill 任何进程**：fixture
+/// 自己读到换行就 `exit(9)`。名字与断言对不上，等于宣称覆盖了「被外部终止」
+/// 却根本没测。真正的「被外部终止」见下一条用例，这条改为如实描述
+/// 「对端在服务请求期间自行崩溃」。
 #[tokio::test]
-async fn killed_mid_request_reaps_and_closes_channel() {
+async fn crash_while_servicing_request_is_observed_as_eof_and_failure() {
     let mut child = fixture_child("exit-after-first-request");
     let stdin = child.stdin.take().expect("stdin 应被管接");
     let mut stdin = stdin;
@@ -197,6 +214,53 @@ async fn killed_mid_request_reaps_and_closes_channel() {
         .expect("崩溃进程应及时回收")
         .expect("wait 应成功");
     assert!(!status.success(), "请求期间崩溃退出码必须为失败：{status}");
+}
+
+/// 场景：Helper 服务请求期间**被外部强制终止**（由测试真的发信号杀掉它）。
+///
+/// 与上一条的区别是「谁让它死」：上一条是对端自己崩，这一条是宿主杀它。
+/// 读取端在两种情况下都只该看到帧边界上的收尾（EOF 或截断），但这里额外要
+/// 证明两件事：`kill` 之后进程真的被回收（拿得到失败退出状态，而不是留僵尸），
+/// 并且读取不会挂住。
+#[tokio::test]
+async fn externally_killed_helper_reaps_and_closes_channel() {
+    let mut child = helper_child();
+    let mut stdin = child.stdin.take().expect("stdin 应被管接");
+    let stdout = child.stdout.take().expect("stdout 应被管接");
+    let mut stdout = BufReader::new(stdout);
+
+    // 先握手，确保它是「活着且已就绪」的进程，而不是启动失败的空壳。
+    init_env(&mut stdin, &mut stdout, 1).await;
+
+    // 发出请求但不等应答，随即强制终止。
+    send(&mut stdin, 2, proto::methods::gateway::PING, json!({})).await;
+    // 用 `start_kill` 而不是 `kill`：后者内部已经 `wait` 过，之后再 `wait`
+    // 拿不到状态。这里要的就是「杀 + 自己回收一次」。
+    child.start_kill().expect("应能强制终止 Helper");
+
+    let status = timeout(IO_TIMEOUT, child.wait())
+        .await
+        .expect("被终止的进程必须能及时回收，不得留下僵尸")
+        .expect("wait 应成功");
+    assert!(!status.success(), "强制终止的退出状态必须是失败：{status}");
+
+    // 管道已关：读端必须以 EOF 或截断收尾，不得挂起。
+    let result = timeout(IO_TIMEOUT, proto::read_frame(&mut stdout))
+        .await
+        .expect("进程被终止后读取必须及时返回，不得永久挂起");
+    match result {
+        // 恰好停在帧边界。
+        Ok(None) => {}
+        // 终止前应答已写出：那必须是本条请求的应答，不能是别人的。
+        Ok(Some(frame)) => assert_eq!(frame.id, 2, "只可能是终止前已写出的 ping 应答"),
+        // 停在帧中间：截断。这是「杀在写一半」时唯一正确的判定。
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "被终止后的收尾只允许 EOF 或截断，实际 {error}"
+        ),
+    }
+    drop(stdin);
 }
 
 /// 场景：真实 Helper 重启后能够处理新请求。用连续两个真实进程各自完成

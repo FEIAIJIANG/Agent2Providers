@@ -37,15 +37,22 @@ fn main() {
             let mut out = std::io::stdout();
             let _ = out.write_all(b"{\"id\":1,\"method\":\"pin");
             let _ = out.flush();
-            std::thread::sleep(Duration::from_secs(2));
+            // 只要保证「字节已进管道、写端随后关闭」即可；200 ms 足够，
+            // 又不会让测试白等（读取端判定与这个时长无关）。
+            std::thread::sleep(Duration::from_millis(200));
         }
 
-        // 输出超过协议上限（128 MiB）、且没有换行的数据，且不主动退出。
-        // 读取端必须在到达上限时立即失败，不能无界缓冲、也不能干等 EOF。
+        // 输出远超**调用方注入的**帧上限、且没有换行的数据，并且不主动退出。
+        //
+        // ── 为什么不按 128 MiB 的协议常量写 ─────────────────────────
+        // 读取端（测试）用 `read_frame_with_limit` 把上限压到 64 KiB，这里写
+        // 256 KiB 就足以越过它。若坚持按真实常量 128 MiB 写，一条测试要真
+        // 写 128 MiB 进管道、读取端再堆同样大的缓冲 —— 占几百 MB 内存和数秒
+        // 时间，却不多验证任何东西（两条路径是同一份代码，只差一个参数）。
         "emit-oversized-no-newline" => {
             let mut out = std::io::stdout();
-            let block = vec![b'x'; 64 * 1024];
-            let blocks = (128 * 1024 * 1024) / (64 * 1024) + 16;
+            let block = vec![b'x'; 8 * 1024];
+            let blocks = (256 * 1024) / (8 * 1024);
             for _ in 0..blocks {
                 if out.write_all(&block).is_err() {
                     break;
@@ -53,7 +60,9 @@ fn main() {
             }
             let _ = out.flush();
             // 保持进程存活：证明读取端不是靠对端 EOF 才判定超限。
-            std::thread::sleep(Duration::from_secs(60));
+            // 10 s 足够覆盖任何断言失败后的观察窗口，又不会在测试异常中断时
+            // 留下一个睡 60 s 的孤儿把 CI 拖住（另有 kill_on_drop 兜底）。
+            std::thread::sleep(Duration::from_secs(10));
         }
 
         // 持续写合法帧，直到 stdout 写入失败（对端关闭读端），然后正常退出。
