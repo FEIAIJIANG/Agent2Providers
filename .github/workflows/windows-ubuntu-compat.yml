@@ -1,0 +1,49 @@
+name: windows-ubuntu-compat
+
+# 只做 Windows / Ubuntu 构建兼容性门禁；macOS 暂停，安装包与发布链路不在此文件内。
+on:
+  push:
+    branches: [feat/muse-native-provider]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+
+jobs:
+  msrv:
+    name: 声明的 MSRV 编译检查 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # rust-version 写在 Cargo.toml 的 workspace.package 里；用固定 1.88
+      # 验证声明的 MSRV 确实能编译，避免声明值低于真实依赖要求。
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.88'
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/providers -> ../../target
+          cache-on-failure: true
+      - name: 锁定依赖全目标编译检查
+        run: cargo check --locked --workspace --all-targets
+      - name: 格式检查
+        run: cargo fmt --all -- --check
