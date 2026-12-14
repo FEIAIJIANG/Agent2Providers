@@ -1,0 +1,133 @@
+use agent2api_provider_protocol as proto;
+use serde_json::{json, Value};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::{timeout, Duration};
+
+async fn send(stdin: &mut ChildStdin, id: i64, method: &str, params: Value) {
+    let frame = proto::Frame {
+        id,
+        method: Some(method.to_string()),
+        params: Some(params),
+        ..Default::default()
+    };
+    proto::write_frame(stdin, &frame)
+        .await
+        .expect("request frame should be written");
+}
+
+async fn receive(stdout: &mut BufReader<ChildStdout>, expected_id: i64) -> proto::Frame {
+    let frame = timeout(Duration::from_secs(10), proto::read_frame(stdout))
+        .await
+        .expect("native helper response should arrive before timeout")
+        .expect("native helper response should be readable")
+        .expect("native helper should not close stdout before responding");
+    assert_eq!(frame.id, expected_id, "response must correlate to request id");
+    frame
+}
+
+async fn start_helper() -> (Child, ChildStdin, BufReader<ChildStdout>) {
+    let executable = env!("CARGO_BIN_EXE_agent2api-providers");
+    let mut child = Command::new(executable)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("provider helper process should spawn");
+    let stdin = child.stdin.take().expect("helper stdin should be piped");
+    let stdout = BufReader::new(child.stdout.take().expect("helper stdout should be piped"));
+    (child, stdin, stdout)
+}
+
+async fn exercise_helper_process() {
+    let (mut child, mut stdin, mut stdout) = start_helper().await;
+
+    send(
+        &mut stdin,
+        1,
+        proto::methods::gateway::INIT,
+        json!({
+            "env": {
+                "data_dir": std::env::temp_dir().to_string_lossy(),
+                "host_version": "native-helper-process-test",
+                "target": std::env::consts::ARCH,
+                "proxy": "",
+                "debug_traffic": false,
+                "loopback_port": 0
+            }
+        }),
+    )
+    .await;
+    let initialized = receive(&mut stdout, 1).await;
+    assert!(initialized.error.is_none(), "init must succeed: {:?}", initialized.error);
+    let providers = initialized.result.expect("init must return provider metadata");
+    assert!(
+        providers.as_array().is_some_and(|items| items.iter().any(|item| item["id"] == "muse-runtime")),
+        "real process handshake must advertise Muse Runtime"
+    );
+
+    send(
+        &mut stdin,
+        2,
+        "native.helpers",
+        json!({"provider":"muse-runtime"}),
+    )
+    .await;
+    let helpers = receive(&mut stdout, 2).await;
+    assert!(helpers.error.is_none(), "helper discovery must succeed");
+    let helpers = helpers.result.expect("helper discovery result");
+    assert_eq!(helpers[0]["id"], "muse.browser.v1");
+    assert!(helpers[0]["operations"].as_array().is_some_and(|ops| {
+        ops.iter().any(|operation| operation == "runtime.check")
+    }));
+
+    send(
+        &mut stdin,
+        3,
+        "native.call",
+        json!({
+            "provider":"muse-runtime",
+            "caller":"muse",
+            "helper":"muse.browser.v1",
+            "operation":"runtime.check",
+            "payload":{}
+        }),
+    )
+    .await;
+    let runtime = receive(&mut stdout, 3).await;
+    assert!(runtime.error.is_none(), "runtime.check must succeed");
+    let runtime = runtime.result.expect("runtime report");
+    assert_eq!(runtime["helper"], "muse.browser.v1");
+    assert_eq!(runtime["runtime"], "chromium");
+    assert!(runtime["available"].is_boolean());
+
+    send(
+        &mut stdin,
+        4,
+        "native.call",
+        json!({
+            "provider":"muse-runtime",
+            "caller":"muse",
+            "helper":"muse.browser.v1",
+            "operation":"cdp.send",
+            "payload":{"method":"Runtime.evaluate"}
+        }),
+    )
+    .await;
+    let rejected = receive(&mut stdout, 4).await;
+    assert!(rejected.error.is_some(), "arbitrary CDP operations must be rejected");
+
+    drop(stdin);
+    timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("helper should shut down cleanly after stdin EOF")
+        .expect("helper process should exit");
+}
+
+#[tokio::test]
+async fn muse_native_helper_uses_real_json_line_process_transport() {
+    // Run twice to cover a clean helper restart with a fresh process and protocol state.
+    exercise_helper_process().await;
+    exercise_helper_process().await;
+}
