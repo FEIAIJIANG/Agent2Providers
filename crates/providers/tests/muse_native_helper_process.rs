@@ -124,10 +124,14 @@ async fn exercise_helper_process(instance: usize) {
     assert!(rejected.error.is_some(), "arbitrary CDP operations must be rejected");
 
     drop(stdin);
-    timeout(Duration::from_secs(10), child.wait())
+    let status = timeout(Duration::from_secs(10), child.wait())
         .await
         .expect("helper should shut down cleanly after stdin EOF")
         .expect("helper process should exit");
+    assert!(
+        status.success(),
+        "helper must exit successfully after stdin EOF, got {status}"
+    );
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
