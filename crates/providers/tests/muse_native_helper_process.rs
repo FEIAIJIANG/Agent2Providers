@@ -171,10 +171,42 @@ async fn exercise_helper_process(instance: usize) {
         "video generation must reject a missing host account, task id, prompt and bounds"
     );
 
+    // The process boundary must validate every typed field and reject extra
+    // caller-controlled fields before touching a browser or account context.
+    let invalid_media_payloads = [
+        json!({"host_account_id":"account-1","task_id":"","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}),
+        json!({"host_account_id":" account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9"}),
+        json!({"host_account_id":"account-1","task_id":"task-1","prompt":7,"duration_seconds":8,"aspect_ratio":"16:9"}),
+        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":true,"aspect_ratio":"16:9"}),
+        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":16}),
+        json!({"host_account_id":"account-1","task_id":"task-1","prompt":"hello","duration_seconds":8,"aspect_ratio":"16:9","account_key":"attacker"}),
+    ];
+    for (index, payload) in invalid_media_payloads.into_iter().enumerate() {
+        let request_id = 6 + index as i64;
+        send(
+            &mut stdin,
+            request_id,
+            "native.call",
+            json!({
+                "provider":"muse-runtime",
+                "caller":"muse",
+                "helper":"muse.browser.v1",
+                "operation":"media.generate_video",
+                "payload":payload
+            }),
+        )
+        .await;
+        let response = receive(&mut stdout, request_id).await;
+        assert!(
+            response.error.is_some(),
+            "invalid media payload case {index} must be rejected at the helper boundary"
+        );
+    }
+
     // Rejected CDP and malformed media calls must not poison the process-level RPC loop.
     // The protocol ping is provider-independent and should still receive a reply.
-    send(&mut stdin, 6, proto::methods::gateway::PING, json!({})).await;
-    let ping = receive(&mut stdout, 6).await;
+    send(&mut stdin, 12, proto::methods::gateway::PING, json!({})).await;
+    let ping = receive(&mut stdout, 12).await;
     assert!(ping.error.is_none(), "helper must remain responsive after a rejected operation");
     assert_eq!(ping.result, Some(Value::Null));
 
