@@ -37,6 +37,12 @@ fn validate_task_id(value: Option<&Value>) -> Option<&str> {
     (!value.is_empty() && value == value.trim() && value.len() <= 128).then_some(value)
 }
 
+/// Any non-null upstream ID reserves a task for the generic provider poller.
+/// Invalid persisted values must fail closed rather than trigger local resubmission.
+fn has_upstream_task_binding(task: &Value) -> bool {
+    task.get("upstream_task_id").is_some_and(|value| !value.is_null())
+}
+
 fn validate_idempotency_key(value: Option<&Value>) -> Result<Option<&str>> {
     match value {
         None => Ok(None),
@@ -316,9 +322,11 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
 fn process_task(task: &Value) -> Result<bool> {
     let task_id = validate_task_id(task.get("task_id"))
         .ok_or_else(|| Error::http(502, "视频任务缺少有效的宿主任务 ID"))?;
-    // Tasks with a persisted upstream ID belong to a provider poller, not this
-    // local Chromium worker. Never replace upstream polling with a failed state.
-    if task["upstream_task_id"].as_str().is_some() { return Ok(true); }
+    // Tasks with any persisted upstream binding belong to a provider poller,
+    // not this local Chromium worker. Treat malformed non-null values as bound
+    // too: falling through could submit a second browser job for a task whose
+    // upstream identity is corrupt or was written by another worker.
+    if has_upstream_task_binding(task) { return Ok(true); }
     if task["status"] == "cancel_pending" {
         if task["poll_attempts"].as_u64().unwrap_or(0) == 0 {
             let _ = advance(task, "canceled", None, None)?;
@@ -548,6 +556,17 @@ mod tests {
         assert!(!has_valid_hatch_session(Some(&json!(123))));
         assert!(!has_valid_hatch_session(Some(&json!(""))));
         assert!(!has_valid_hatch_session(Some(&json!("   "))));
+    }
+
+    #[test]
+    fn any_non_null_upstream_binding_prevents_local_resubmission() {
+        assert!(!has_upstream_task_binding(&json!({"task_id":"t-1"})));
+        assert!(!has_upstream_task_binding(&json!({"upstream_task_id":null})));
+        assert!(has_upstream_task_binding(&json!({"upstream_task_id":"remote-1"})));
+        assert!(has_upstream_task_binding(&json!({"upstream_task_id":""})));
+        assert!(has_upstream_task_binding(&json!({"upstream_task_id":"  " })));
+        assert!(has_upstream_task_binding(&json!({"upstream_task_id":123})));
+        assert!(has_upstream_task_binding(&json!({"upstream_task_id":{}})));
     }
 
     #[test]
