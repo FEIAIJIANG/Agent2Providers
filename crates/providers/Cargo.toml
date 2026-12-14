@@ -12,6 +12,12 @@ homepage.workspace = true
 name = "agent2api-providers"
 path = "src/main.rs"
 
+# 进程级故障注入测试用的辅助 Helper（真实独立进程，非 mock）。
+# 只依赖 std，不进发布包；仅由 tests/muse_native_helper_faults.rs 启动。
+[[bin]]
+name = "helper_fault_fixture"
+path = "src/bin/helper_fault_fixture.rs"
+
 # ── feature 设计 ────────────────────────────────────────────
 # `all` 打一个包含全部提供商的包（默认发布形态）。
 # 单家 feature 留给将来「按需出小包」用 —— 现在都还没实现，所以它们
