@@ -232,6 +232,13 @@ fn valid_account_key(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn valid_video_task_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.trim() == value
+        && !value.bytes().any(|byte| byte.is_ascii_control())
+}
+
 fn proxy_server_from_host(
     proxy: &Value,
     direct_override: bool,
@@ -819,6 +826,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "图片生成参数无效".to_string())?;
                     if fields.len() != 2 { return Err("图片生成只接受宿主账号绑定和提示词".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let prompt = fields.get("prompt").and_then(Value::as_str)
                         .ok_or_else(|| "图片提示词必须是文本".to_string())?;
@@ -828,9 +836,10 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "视频生成参数无效".to_string())?;
                     if fields.len() != 5 { return Err("视频生成只接受宿主账号、任务 ID、提示词、时长和宽高比".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let task_id = fields.get("task_id").and_then(Value::as_str)
-                        .filter(|value| !value.is_empty() && value.len() <= 128)
+                        .filter(|value| valid_video_task_id(value))
                         .ok_or_else(|| "视频任务 ID 无效".to_string())?;
                     let prompt = fields.get("prompt").and_then(Value::as_str)
                         .ok_or_else(|| "视频提示词必须是文本".to_string())?;
@@ -847,7 +856,7 @@ impl Provider for MuseRuntimeProvider {
                         .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let task_id = fields.get("task_id").and_then(Value::as_str)
-                        .filter(|value| !value.is_empty() && value.len() <= 128)
+                        .filter(|value| valid_video_task_id(value))
                         .ok_or_else(|| "视频任务 ID 无效".to_string())?;
                     media::cancel_video_generation(&self.browser, key, task_id).await
                 }
@@ -1163,6 +1172,19 @@ mod tests {
         let _ = stop_browser(&browser).await;
         assert!(request.starts_with("GET http://muse-proxy-test.invalid/"),
             "browser traffic must use the account-selected proxy, got: {request}");
+    }
+
+    #[test]
+    fn media_boundary_rejects_malformed_account_and_video_task_ids() {
+        for account in ["", " account-1", "account-1 ", "account/1", "account\\n1", "a".repeat(129).as_str()] {
+            assert!(!valid_account_key(account), "invalid account key must be rejected");
+        }
+        assert!(valid_account_key("account-1_2"));
+
+        for task in ["", " task-1", "task-1 ", "task\\n1", "task\\0id", "a".repeat(129).as_str()] {
+            assert!(!valid_video_task_id(task), "invalid video task id must be rejected");
+        }
+        assert!(valid_video_task_id("task-1_2"));
     }
 
     #[test]
