@@ -25,4 +25,4 @@ tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
 # 单元测试需要启用 runtime 与测试宏（仅测试期，不进入插件生产依赖面）。
-tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
