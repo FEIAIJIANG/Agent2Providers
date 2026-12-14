@@ -118,6 +118,25 @@ async fn exercise_helper_process(instance: usize) {
 
     // A valid account key reaches the read-only status operation; malformed
     // account identities must be rejected before any browser state is consulted.
+    send(
+        &mut stdin,
+        19,
+        "native.call",
+        json!({
+            "provider":"muse-runtime",
+            "caller":"muse",
+            "helper":"muse.browser.v1",
+            "operation":"runtime.status",
+            "payload":{"host_account_id":"account-1"}
+        }),
+    )
+    .await;
+    let valid_status = receive(&mut stdout, 19).await;
+    assert!(
+        valid_status.error.is_none(),
+        "a well-formed host account identity must reach the status operation"
+    );
+
     let oversized_account = "a".repeat(129);
     for (index, account_id) in ["", " account-1", "account-1 ", "account/1", "account\n1", oversized_account.as_str()].into_iter().enumerate() {
         let request_id = 20 + index as i64;
@@ -234,10 +253,14 @@ async fn exercise_helper_process(instance: usize) {
     }
 
     // Cancellation and image operations share the same trusted account boundary.
+    let oversized_task = "a".repeat(129);
     let invalid_followup_calls = [
         ("media.cancel_video_generation", json!({"host_account_id":" account-1","task_id":"task-1"}), "宿主账号绑定无效"),
         ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":" task-1"}), "视频任务 ID 无效"),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task-1 "}), "视频任务 ID 无效"),
         ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\n1"}), "视频任务 ID 无效"),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":"task\u0000id"}), "视频任务 ID 无效"),
+        ("media.cancel_video_generation", json!({"host_account_id":"account-1","task_id":oversized_task.as_str()}), "视频任务 ID 无效"),
         ("media.generate_image", json!({"host_account_id":"account/1","prompt":"hello"}), "宿主账号绑定无效"),
     ];
     for (index, (operation, payload, expected_error)) in invalid_followup_calls.into_iter().enumerate() {
