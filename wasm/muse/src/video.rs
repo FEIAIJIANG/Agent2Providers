@@ -26,6 +26,12 @@ fn has_valid_hatch_session(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str).is_some_and(|cookie| !cookie.trim().is_empty())
 }
 
+fn validate_opaque_id(value: Option<&Value>, max_len: usize) -> Option<&str> {
+    let value = value?.as_str()?;
+    (!value.trim().is_empty() && value == value.trim() && value.len() <= max_len)
+        .then_some(value)
+}
+
 fn validate_task_id(value: Option<&Value>) -> Option<&str> {
     let value = value?.as_str()?;
     (!value.is_empty() && value == value.trim() && value.len() <= 128).then_some(value)
@@ -232,8 +238,7 @@ fn validate_video_chunk(
 }
 
 fn upload_video(task_id: &str, media: &Value) -> Result<String> {
-    let media_id = media["media_id"].as_str()
-        .filter(|value| !value.is_empty() && value.len() <= 128)
+    let media_id = validate_opaque_id(media.get("media_id"), 128)
         .ok_or_else(|| Error::http(502, "Muse 未返回有效视频句柄"))?;
     let mime = media["mime"].as_str().unwrap_or("");
     let size = media["size"].as_u64()
@@ -250,8 +255,7 @@ fn upload_video(task_id: &str, media: &Value) -> Result<String> {
             "kind":"video",
             "mime":mime
         }))?;
-        let resource_id = begun["resource_id"].as_str()
-            .filter(|value| !value.is_empty() && value.len() <= 128)
+        let resource_id = validate_opaque_id(begun.get("resource_id"), 128)
             .ok_or_else(|| Error::http(502, "宿主未返回视频资源 ID"))?
             .to_string();
         created_resource = Some(resource_id.clone());
@@ -520,6 +524,20 @@ mod tests {
         assert!(validate_video_signature("video/mp4", b"1234ftyp").is_err());
         assert!(validate_video_signature("video/webm", b"\x00\x00\x00\x18ftypisom").is_err());
         assert!(validate_video_signature("video/unknown", b"anything").is_err());
+    }
+
+    #[test]
+    fn media_and_resource_handles_must_be_trimmed_bounded_text() {
+        assert_eq!(validate_opaque_id(Some(&json!("media-1")), 128), Some("media-1"));
+        assert_eq!(validate_opaque_id(Some(&json!("x".repeat(128))), 128).map(str::len), Some(128));
+        assert_eq!(validate_opaque_id(None, 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!(null)), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!(42)), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!("")), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!("   ")), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!(" media-1")), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!("media-1 ")), 128), None);
+        assert_eq!(validate_opaque_id(Some(&json!("x".repeat(129))), 128), None);
     }
 
     #[test]
