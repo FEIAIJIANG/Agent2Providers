@@ -22,3 +22,7 @@ serde_json = "1"
 base64 = "0.22"
 # 分帧只需要 AsyncRead/AsyncWrite 与 BufReader，不需要运行时
 tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+# 单元测试需要启用 runtime 与测试宏（仅测试期，不进入插件生产依赖面）。
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
