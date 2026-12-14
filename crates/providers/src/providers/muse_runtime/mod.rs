@@ -765,6 +765,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
                     if fields.len() != 4 { return Err("上下文操作只接受宿主账号和代理配置".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let proxy_server = proxy_server_from_host(
                         &fields["host_proxy"],
@@ -777,6 +778,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
                     if fields.len() != 1 { return Err("上下文销毁只接受宿主账号绑定".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     dispose_context(&self.browser, key).await
                 }
@@ -784,6 +786,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "参考素材上传参数无效".to_string())?;
                     if fields.len() != 4 { return Err("参考素材上传开始只接受账号、句柄、MIME 和长度".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let upload_id = fields.get("upload_id").and_then(Value::as_str)
                         .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
@@ -797,6 +800,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "参考素材分块参数无效".to_string())?;
                     if fields.len() != 4 { return Err("参考素材分块只接受账号、句柄、偏移和数据".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let upload_id = fields.get("upload_id").and_then(Value::as_str)
                         .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
@@ -810,6 +814,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "参考素材附加参数无效".to_string())?;
                     if fields.len() != 2 { return Err("参考素材附加只接受账号和句柄".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let upload_id = fields.get("upload_id").and_then(Value::as_str)
                         .ok_or_else(|| "参考素材上传句柄无效".to_string())?;
@@ -819,6 +824,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "参考素材清理参数无效".to_string())?;
                     if fields.len() != 1 { return Err("参考素材清理只接受宿主账号绑定".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     media::clear_uploads(&self.browser, key).await
                 }
@@ -864,6 +870,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "图片资源参数无效".to_string())?;
                     if fields.len() != 1 { return Err("图片资源准备只接受宿主账号绑定".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     media::prepare_latest_image(&self.browser, key).await
                 }
@@ -871,6 +878,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "媒体分块参数无效".to_string())?;
                     if fields.len() != 4 { return Err("媒体分块只接受账号、句柄、偏移和长度".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let id = fields.get("media_id").and_then(Value::as_str)
                         .ok_or_else(|| "媒体句柄无效".to_string())?;
@@ -884,6 +892,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "媒体清理参数无效".to_string())?;
                     if fields.len() != 2 { return Err("媒体清理只接受账号和句柄".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let id = fields.get("media_id").and_then(Value::as_str)
                         .ok_or_else(|| "媒体句柄无效".to_string())?;
@@ -893,6 +902,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "聊天参数无效".to_string())?;
                     if fields.len() != 2 { return Err("聊天操作只接受宿主账号绑定和消息文本".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let message = fields.get("message").and_then(Value::as_str)
                         .ok_or_else(|| "聊天消息必须是文本".to_string())?;
@@ -902,6 +912,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
                     if fields.len() != 1 { return Err("登录验证只接受宿主账号绑定".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     verify_session(&self.browser, key).await
                 }
@@ -909,6 +920,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "缺少宿主账号绑定".to_string())?;
                     if fields.len() != 1 { return Err("Cookie 读取只接受宿主账号绑定".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     get_context_cookies(&self.browser, key).await
                 }
@@ -916,6 +928,7 @@ impl Provider for MuseRuntimeProvider {
                     let fields = payload.as_object().ok_or_else(|| "Cookie 参数无效".to_string())?;
                     if fields.len() != 3 { return Err("Cookie 操作只接受宿主账号绑定、cookies 和 expires".to_string()); }
                     let key = fields.get("host_account_id").and_then(Value::as_str)
+                        .filter(|value| valid_account_key(value))
                         .ok_or_else(|| "宿主账号绑定无效".to_string())?;
                     let cookies = fields.get("cookies").ok_or_else(|| "缺少 Cookie".to_string())?;
                     let expires = fields.get("expires").ok_or_else(|| "缺少 Cookie 过期时间映射".to_string())?;
