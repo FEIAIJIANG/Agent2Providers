@@ -45,7 +45,10 @@ pub use chat::{
     ChatRequest, ConversationRequest, CooldownModels, ErrorClass, ReasoningPatch, RetryAdvice,
     StreamHead, UpstreamKind,
 };
-pub use frame::{decode_chunk, encode_chunk, read_frame, write_frame, Frame, FrameKind, WireError};
+pub use frame::{
+    decode_chunk, encode_chunk, read_frame, read_frame_with_limit, write_frame, Frame, FrameKind,
+    WireError,
+};
 pub use limits::{
     DEFAULT_WINDOW_BYTES, FRAME_OVERHEAD_BYTES, MAX_CHUNK_BYTES, MAX_LINE_BYTES, PROTOCOL_VERSION,
 };

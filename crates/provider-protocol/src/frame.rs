@@ -244,9 +244,12 @@ where
 /// 换行/EOF 前会把字节无界堆进 `piece`，长度检查形同虚设 —— 一个不换行的对端
 /// 就能让缓冲区无限增长（`panic = "abort"` 下等于整个桌面应用 OOM 消失）。
 ///
-/// 拆出 `max_bytes` 参数是为了让单元测试用一个很小的上限真实覆盖"有界"行为，
-/// 无需真的构造上百 MiB 的输入。
-async fn read_frame_with_limit<R>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Frame>>
+/// ── 为什么它是 `pub` ──────────────────────────────────────────
+/// 两个用途：其一，收 `max_bytes` 让单元测试用一个很小的上限真实覆盖「有界」
+/// 行为，不必造上百 MiB 的输入；其二，进程级测试（`providers/tests/`）也用它
+/// 把真实子进程的注入上限压到几十 KiB —— 若只能用 128 MiB 常量，一条测试就得
+/// 真写 128 MiB 进管道再堆同样大的缓冲，那点覆盖换不来这么多内存与时间。
+pub async fn read_frame_with_limit<R>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Frame>>
 where
     R: AsyncBufRead + Unpin,
 {
