@@ -40,7 +40,12 @@ async fn start_helper() -> (Child, ChildStdin, BufReader<ChildStdout>) {
     (child, stdin, stdout)
 }
 
-async fn exercise_helper_process() {
+async fn exercise_helper_process(instance: usize) {
+    let data_dir = std::env::temp_dir().join(format!(
+        "agent2api-muse-helper-process-test-{}-{instance}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
     let (mut child, mut stdin, mut stdout) = start_helper().await;
 
     send(
@@ -49,7 +54,7 @@ async fn exercise_helper_process() {
         proto::methods::gateway::INIT,
         json!({
             "env": {
-                "data_dir": std::env::temp_dir().to_string_lossy(),
+                "data_dir": data_dir.to_string_lossy(),
                 "host_version": "native-helper-process-test",
                 "target": std::env::consts::ARCH,
                 "proxy": "",
@@ -123,11 +128,12 @@ async fn exercise_helper_process() {
         .await
         .expect("helper should shut down cleanly after stdin EOF")
         .expect("helper process should exit");
+    let _ = std::fs::remove_dir_all(data_dir);
 }
 
 #[tokio::test]
 async fn muse_native_helper_uses_real_json_line_process_transport() {
     // Run twice to cover a clean helper restart with a fresh process and protocol state.
-    exercise_helper_process().await;
-    exercise_helper_process().await;
+    exercise_helper_process(1).await;
+    exercise_helper_process(2).await;
 }
