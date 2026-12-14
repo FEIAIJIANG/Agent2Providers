@@ -116,6 +116,30 @@ async fn exercise_helper_process(instance: usize) {
         "raw CDP must never be exposed through the helper allowlist"
     );
 
+    // A valid account key reaches the read-only status operation; malformed
+    // account identities must be rejected before any browser state is consulted.
+    for (index, account_id) in [" account-1", "account-1 ", "account/1", "account\\n1"].into_iter().enumerate() {
+        let request_id = 20 + index as i64;
+        send(
+            &mut stdin,
+            request_id,
+            "native.call",
+            json!({
+                "provider":"muse-runtime",
+                "caller":"muse",
+                "helper":"muse.browser.v1",
+                "operation":"runtime.status",
+                "payload":{"host_account_id":account_id}
+            }),
+        )
+        .await;
+        let response = receive(&mut stdout, request_id).await;
+        assert!(
+            response.error.is_some(),
+            "malformed account identity case {index} must be rejected before runtime lookup"
+        );
+    }
+
     send(
         &mut stdin,
         3,
