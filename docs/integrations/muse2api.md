@@ -199,6 +199,25 @@ Muse 图片生成和编辑现在会向当前账号的加密 secret 写入一份�
 - 图片生成时，WASM 从 Chromium helper 逐块读取最多 48 KiB 的数据，分别写入临时 API 响应资源与宿主持久化媒体库。宿主对写入偏移、MIME、文件长度、SHA-256 和账号归属进行校验。
 - 媒体历史记录保存宿主 asset ID；管理历史接口同时返回 sealed assets。资源可通过宿主受保护的 `/api/media/assets` 路由做 HEAD、Range 下载和删除。
 - 当前只打通图片持久化。Muse 视频异步任务提交、轮询、取消、重启恢复和 `/v1/videos` 仍未实现，不会把现有维护任务或图片资源接口包装成视频任务 API。
+## 8.1 视频提交能力边界与通用 Worker 兼容性
+
+Muse 的 `media.generate_video` 管理动作接收可选幂等键，并通过宿主
+`provider.media-tasks.v1` 创建账号隔离的持久任务；该动作返回的是宿主任务
+ID，而不是独立上游服务的 upstream task ID。实际生成仍由 Muse 账号专属的
+Chromium Worker 执行。
+
+因此 `muse-video` 目前只声明 `supports_video_generation: true`，不会声明
+`supports_video_task_submission` 或 `supports_video_task_polling`。这不是功能
+遗漏，而是有意的 fail-closed 边界：通用宿主提交 Worker 要求 Provider 对宿主
+task ID 提供跨重启稳定的上游任务绑定，并返回 upstream task ID；Muse 当前
+网页流程没有可证明满足该协议的独立上游任务句柄。不能把宿主任务 ID 冒充
+上游 ID，也不能让通用 Worker 再次创建一条嵌套宿主任务。
+
+新增回归测试锁定这一能力边界。只有在 Muse Runtime 能持久化
+host-task-ID 到真实上游任务的映射、重复提交返回同一上游 ID，并完成取消、
+轮询和恢复验收后，才可打开通用 submission/polling 能力位。当前 Muse 视频
+仍走原有账号级 Worker；公共视频 API 保持关闭，直到完整验收通过。
+
 ## 9. 许可证与验收纪律
 
 Muse2API 是 MIT；Agent2Providers WASM 包按本仓库现行 AGPL-3.0-only 许可。保留 Muse 原版权声明，并在分发前复核衍生作品和依赖的许可证义务。
