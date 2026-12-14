@@ -67,10 +67,29 @@ struct BrowserContext {
     cancel_video_task: Option<String>,
 }
 
+/// Ask Chromium to close itself before killing the launcher process.
+///
+/// `Child::kill()` only terminates the browser launcher. Renderer and GPU
+/// helpers are separate processes; on Windows they can survive the launcher
+/// and keep the temporary profile locked. `Browser.close` is a fixed,
+/// allowlisted CDP operation that makes Chromium shut down its whole process
+/// tree on both Windows and Ubuntu. The final kill is only a fallback for a
+/// browser that no longer answers CDP.
+async fn terminate_browser(child: &mut Child, port: u16) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            cdp_command(port, "Browser.close", json!({})),
+        ).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 impl BrowserRuntime {
     async fn stop(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        terminate_browser(&mut self.child, self.port).await;
         let _ = std::fs::remove_dir_all(&self.profile_dir);
     }
 
@@ -1087,11 +1106,19 @@ mod tests {
             !items.iter().any(|item| item["name"] == "stale_cookie"));
         let isolated = first_value == "session-a-updated" && second_value == "session-b" && domain_scoped && stale_removed;
 
+        let profile_dir = {
+            let slot = browser.lock().await;
+            slot.as_ref().expect("Chromium runtime should remain active").profile_dir.clone()
+        };
         let _ = dispose_context(&browser, "account-a").await;
         let _ = dispose_context(&browser, "account-b").await;
         let _ = stop_browser(&browser).await;
 
         assert!(isolated, "Chromium BrowserContexts must not share Muse session Cookies");
+        assert!(
+            !profile_dir.exists(),
+            "browser shutdown must remove the isolated temporary profile directory"
+        );
     }
 
     #[test]
