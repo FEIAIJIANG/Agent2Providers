@@ -1805,6 +1805,11 @@ mod tests {
                 state2.busy.store(true, Ordering::Release);
                 state2.entered.notify_waiters();
                 state2.wait_gate().await;
+                // 与 FakeProvider 的 `hold` 操作一样，手工模拟的在途请求在退出时
+                // 必须复位 busy 并唤醒 wait_idle。此前只 drop(guard)，令
+                // wait_idle() 永远等不到 busy=false，测试必挂（与关闭逻辑无关）。
+                state2.busy.store(false, Ordering::Release);
+                state2.idle.notify_waiters();
                 drop(guard);
             }
         });
@@ -1958,6 +1963,12 @@ mod tests {
         assert_eq!(rejected.id, 3, "先到的应是被拒绝的那条普通请求");
         let error = rejected.error.expect("SHUTDOWN 之后到达的普通请求必须被拒绝");
         assert!(error.message.contains("正在关闭"), "实际错误：{error}");
+
+        // 放行门闩：关闭收尾正在等这条在途 hold 请求结束。测试此前只发了
+        // hold 却从未 open_gate，导致 id=1 与 id=2 的应答永远不到、recv 5 秒
+        // 超时（serve.rs:1513）。这里放开后，顺序断言才真正可验证。
+        state.open_gate();
+        state.wait_idle().await;
 
         // 在途请求的应答先于 SHUTDOWN 的应答（收尾要等它结束）。
         let finished = h.recv().await;
