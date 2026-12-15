@@ -44,6 +44,8 @@ pub mod loomy;
 pub mod modelscope;
 #[cfg(feature = "monkeycode")]
 pub mod monkeycode;
+#[cfg(feature = "muse-runtime")]
+pub mod muse_runtime;
 #[cfg(feature = "officeace")]
 pub mod officeace;
 #[cfg(feature = "orcaterm")]
@@ -189,6 +191,9 @@ pub fn registry() -> Vec<BoxProvider> {
 
     #[cfg(feature = "quwork")]
     list.push(Box::new(quwork::QuWorkProvider));
+
+    #[cfg(feature = "muse-runtime")]
+    list.push(Box::new(muse_runtime::MuseRuntimeProvider::default()));
 
     list
 }

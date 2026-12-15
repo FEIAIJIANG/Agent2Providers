@@ -1,0 +1,77 @@
+name: Muse native runtime helper check
+
+on:
+  push:
+    branches: [feat/muse-native-provider]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helper:
+    name: Native helper acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Diagnose headless Chrome startup
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "uid=$(id -u)"
+          command -v google-chrome || command -v chromium || command -v chromium-browser
+          (google-chrome --version || chromium --version || chromium-browser --version)
+          browser="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chrome)"
+          echo "selected-smoke-browser=$browser"
+          "$browser" --version
+          profile="$(mktemp -d)"
+          "$browser" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+            --disable-background-networking --disable-extensions --disable-sync --disable-component-update \
+            --disable-dev-shm-usage --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
+            "--user-data-dir=$profile" about:blank >"$profile/chrome.log" 2>&1 &
+          chrome_pid=$!
+          for _ in $(seq 1 150); do
+            if [ -s "$profile/DevToolsActivePort" ]; then
+              pkill -f -- "--user-data-dir=$profile" || true
+              kill "$chrome_pid" || true
+              wait "$chrome_pid" || true
+              sleep 0.2
+              rm -rf "$profile" || true
+              exit 0
+            fi
+            if ! kill -0 "$chrome_pid" 2>/dev/null; then
+              wait "$chrome_pid" || true
+              cat "$profile/chrome.log"
+              rm -rf "$profile"
+              exit 1
+            fi
+            sleep 0.2
+          done
+          cat "$profile/chrome.log"
+          pkill -f -- "--user-data-dir=$profile" || true
+          kill "$chrome_pid" || true
+          wait "$chrome_pid" || true
+          sleep 0.2
+          rm -rf "$profile" || true
+          exit 1
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test Muse runtime and account isolation
+        if: runner.os == 'Linux'
+        env:
+          MUSE_REQUIRE_CHROMIUM_TEST: "1"
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
+      - name: Test Muse runtime without host-installed Chromium requirement
+        if: runner.os == 'Windows'
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime
+      - name: Verify isolated native helper process protocol lifecycle
+        run: cargo test -p agent2api-providers --no-default-features --features muse-runtime --test muse_native_helper_process -- --nocapture
+      - name: Check full provider package
+        run: cargo check -p agent2api-providers

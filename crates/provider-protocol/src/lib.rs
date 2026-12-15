@@ -35,6 +35,7 @@ pub mod methods;
 pub mod model;
 pub mod provider;
 pub mod proxy;
+pub mod video;
 
 pub use account::{
     AccountSecret, AccountView, CheckinOutcome, CheckinReport, LoginCallback, LoginCancel,
@@ -45,7 +46,10 @@ pub use chat::{
     ChatRequest, ConversationRequest, CooldownModels, ErrorClass, ReasoningPatch, RetryAdvice,
     StreamHead, UpstreamKind,
 };
-pub use frame::{decode_chunk, encode_chunk, read_frame, write_frame, Frame, FrameKind, WireError};
+pub use frame::{
+    decode_chunk, encode_chunk, read_frame, read_frame_with_limit, write_frame, Frame, FrameKind,
+    WireError,
+};
 pub use limits::{
     DEFAULT_WINDOW_BYTES, FRAME_OVERHEAD_BYTES, MAX_CHUNK_BYTES, MAX_LINE_BYTES, PROTOCOL_VERSION,
 };
@@ -57,6 +61,10 @@ pub use provider::{
     ProviderInfo,
 };
 pub use proxy::WireProxy;
+pub use video::{
+    validated_upstream_task_id, VideoChunk, VideoChunkRequest, VideoTaskCapabilities,
+    VideoTaskError, VideoTaskErrorClass, VideoTaskSnapshot, VideoTaskStatus, VideoTaskSubmission,
+};
 
 /// 握手时网关告知插件的运行环境。
 ///

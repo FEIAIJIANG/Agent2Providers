@@ -19,6 +19,7 @@ members = [
     "kuku",
     "modelscope",
     "modelscope-intl",
+    "muse",
     "monkeycode",
     "monkeycode-intl",
     "lobsterai",

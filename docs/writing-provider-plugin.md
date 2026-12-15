@@ -280,3 +280,17 @@ cargo build --release --target wasm32-unknown-unknown
 1. 用新版 `agent2api-wasm-sdk` 重新构建即可，无需修改业务代码；不要手写 `a2a_message_limit`。
 2. 自有传输护栏请引用 `agent2api_wasm_sdk::MAX_MESSAGE`，不要再写死 14 / 16 MiB。
 3. 大正文继续经 `resources.v1` 分片发送（在 `requires` 中声明）；SDK 在正文超过 1 MiB 时自动切换到资源通道。
+
+### 通用异步视频任务契约
+
+`agent2api-provider-protocol::video` 与 `agent2api-provider-sdk::video` 定义了
+provider 中立的视频任务接口：模型清单需显式声明 `supports_video_generation`，
+以及独立的 `supports_video_task_submission` / `supports_video_task_polling` /
+`supports_video_task_cancel`；宿主只在对应能力为真时调用
+`media.generate_video`、`media.poll_video_generation`、
+`media.cancel_video_generation` 与 `media.read_video_generation_chunk`。
+
+提交必须把宿主的 `task_id` 当作幂等键，并为重复调用返回同一个上游 ID；
+SDK 的 `video::submission` / `video::snapshot` / `video::chunk` /
+`video::error_message` 负责生成合法响应与可分类错误。状态词表、上游 ID
+限制和分片上限以协议 crate 为准，宿主与插件共用同一套 JSON 形状。

@@ -1,0 +1,18 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "native.helpers.v1",
+    "provider.media-assets.v1",
+    "images.v1",
+    "resources.v1",
+    "tasks.v1",
+    "provider.media-tasks.v1"
+  ],
+  "origins": [],
+  "memory_mib": 64,
+  "concurrency": 2,
+  "helpers": [
+    "muse.browser.v1"
+  ]
+}

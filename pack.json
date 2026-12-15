@@ -209,6 +209,12 @@
       "label": "QuWork",
       "order": 33,
       "default_enabled": true
+    },
+    {
+      "id": "muse-runtime",
+      "label": "Muse Runtime（内部辅助程序）",
+      "order": 99,
+      "default_enabled": true
     }
   ],
   "icons": "assets",

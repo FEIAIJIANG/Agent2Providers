@@ -12,13 +12,19 @@ homepage.workspace = true
 name = "agent2api-providers"
 path = "src/main.rs"
 
+# 进程级故障注入测试用的辅助 Helper（真实独立进程，非 mock）。
+# 只依赖 std，不进发布包；仅由 tests/muse_native_helper_faults.rs 启动。
+[[bin]]
+name = "helper_fault_fixture"
+path = "src/bin/helper_fault_fixture.rs"
+
 # ── feature 设计 ────────────────────────────────────────────
 # `all` 打一个包含全部提供商的包（默认发布形态）。
 # 单家 feature 留给将来「按需出小包」用 —— 现在都还没实现，所以它们
 # 只控制「编不编进二进制」，不改变任何行为。
 [features]
 default = ["all"]
-all = ["demo", "commandcode", "modelscope", "orcaterm", "loomy", "lobsterai", "raccoon", "atomcode", "autoclaw", "officeace", "zcode", "workbuddy", "cline", "kuku", "monkeycode", "qoder", "qwenwork", "trae", "catpaw", "accio", "codearts", "antigravity", "doubaowork", "kiro", "astudio", "quwork"]
+all = ["demo", "commandcode", "modelscope", "orcaterm", "loomy", "lobsterai", "raccoon", "atomcode", "autoclaw", "officeace", "zcode", "workbuddy", "cline", "kuku", "monkeycode", "qoder", "qwenwork", "trae", "catpaw", "accio", "codearts", "antigravity", "doubaowork", "kiro", "astudio", "quwork", "muse-runtime"]
 demo = []
 commandcode = []
 modelscope = []
@@ -45,6 +51,7 @@ doubaowork = []
 kiro = []
 astudio = []
 quwork = []
+muse-runtime = []
 
 [build-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
@@ -109,9 +116,31 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 
 # DPAPI（`CryptUnprotectData`）只有 Windows 有；非 Windows 编译到一份返回
 # 中文错误的桩（见 `crypto.rs` 的 `dpapi` 子模块）。
+# Job Objects（`CreateJobObjectW` / `AssignProcessToJobObject`）另外需要
+# `Win32_System_JobObjects`（其 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 又依赖
+# `Win32_System_Threading` 的 `IO_COUNTERS`）、`Win32_Foundation`（`HANDLE` /
+# `CloseHandle`）与 `Win32_Security`（`CreateJobObjectW` 的签名门控）。
 [target.'cfg(windows)'.dependencies]
 # 用 `windows` 而不是 `windows-sys`：这里要的是「一次调用 + 结构化错误 +
 # 释放 DPAPI 分配的内存」，windows crate 把 BOOL 包成 Result、把输出 blob
-# 包成带 Drop 的 HLOCAL。只开一个叶子 feature。
-windows = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_Registry"] }
+# 包成带 Drop 的 HLOCAL。只开需要的叶子 feature。
+windows = { version = "0.61", features = [
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# 非 Windows（CI 的 Ubuntu）按「独立进程组」清理 Chromium 进程树：
+# `killpg`/`kill` 来自 libc（tokio 本身在 unix 上就依赖它，此处只加直接引用）。
+# 只对本 Runtime 自己启动、自成进程组的子进程发信号，不做任何按进程名的全局清理。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# `#[tokio::test(start_paused = true)]`：让 30s 的 Runtime 锁等待期限在测试里
+# 借助暂停时钟确定性到期，无需真的等 30 秒，也不改生产超时值。
+tokio = { version = "1", features = ["test-util"] }
 

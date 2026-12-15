@@ -45,6 +45,7 @@ pub mod serve;
 pub mod settings;
 mod serve_options;
 pub mod timeouts;
+pub mod video;
 
 pub use checkin::CheckinResult;
 pub use ctx::{PluginCtx, StoreAccount, StoreError, StoreProxy};

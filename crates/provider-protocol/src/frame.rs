@@ -224,8 +224,9 @@ impl std::error::Error for WireError {}
 ///   - `Err(其他)`：IO 错误（管道断了）。同样致命。
 ///
 /// ── 为什么超长要单独判 ──────────────────────────────────────
-/// `read_until` 会一直读到换行，一个不发换行的子进程能让父进程分配任意大的
-/// 缓冲区。这里边读边数，超了就报错，不等它结束。
+/// 实现按底层缓冲分块读，每块追加前后都检查累计长度：超了立即报错，不等换行
+/// 也不等 EOF。绝不能退回 `read_until(b'\n')` —— 那个调用在遇到换行前会把字节
+/// 无界堆进一个 Vec，一个不发换行的对端能让缓冲区无限增长。
 ///
 /// 空行（对端多打了一个换行）被跳过而不是当成坏帧：那是无害的，判死会让
 /// 一个只多写一个 `\n` 的第三方实现完全不可用。
@@ -233,30 +234,62 @@ pub async fn read_frame<R>(reader: &mut R) -> io::Result<Option<Frame>>
 where
     R: AsyncBufRead + Unpin,
 {
+    read_frame_with_limit(reader, MAX_LINE_BYTES).await
+}
+
+/// 读一帧，但把单行累积上限设为 `max_bytes`（正常调用方传 [`MAX_LINE_BYTES`]）。
+///
+/// 分块从底层缓冲取数据，**每块追加前后都检查总长度**：一旦超过上限立即返回
+/// `InvalidData`，不再等换行或 EOF。旧实现用 `read_until(b'\n')`，那个调用在遇到
+/// 换行/EOF 前会把字节无界堆进 `piece`，长度检查形同虚设 —— 一个不换行的对端
+/// 就能让缓冲区无限增长（`panic = "abort"` 下等于整个桌面应用 OOM 消失）。
+///
+/// ── 为什么它是 `pub` ──────────────────────────────────────────
+/// 两个用途：其一，收 `max_bytes` 让单元测试用一个很小的上限真实覆盖「有界」
+/// 行为，不必造上百 MiB 的输入；其二，进程级测试（`providers/tests/`）也用它
+/// 把真实子进程的注入上限压到几十 KiB —— 若只能用 128 MiB 常量，一条测试就得
+/// 真写 128 MiB 进管道再堆同样大的缓冲，那点覆盖换不来这么多内存与时间。
+pub async fn read_frame_with_limit<R>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Frame>>
+where
+    R: AsyncBufRead + Unpin,
+{
     loop {
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            let mut piece: Vec<u8> = Vec::new();
-            let n = reader.read_until(b'\n', &mut piece).await?;
-            if n == 0 && buf.is_empty() {
-                return Ok(None); // 干净的 EOF
-            }
-            buf.extend_from_slice(&piece);
-            if buf.len() > MAX_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("帧超过 {MAX_LINE_BYTES} 字节上限"),
-                ));
-            }
-            if piece.last() == Some(&b'\n') {
-                break;
-            }
-            if n == 0 {
-                // EOF 但缓冲区有半截数据：对端在帧中间死了
+            // 只复制当前缓冲里到换行为止的一段到独立 Vec；这样 `available` 的借用
+            // 在 block 结束即释放，下面才能安全地调用 `reader.consume()`。
+            let (piece, newline, eof) = {
+                let available = reader.fill_buf().await?;
+                if available.is_empty() {
+                    (Vec::new(), false, true)
+                } else if let Some(at) = available.iter().position(|byte| *byte == b'\n') {
+                    (available[..=at].to_vec(), true, false)
+                } else {
+                    (available.to_vec(), false, false)
+                }
+            };
+            if eof {
+                if buf.is_empty() {
+                    return Ok(None); // 帧之间的干净 EOF
+                }
+                // EOF 但已有半截数据：对端在帧中间死了
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "帧在中途被截断（对端未发完就关闭了）",
                 ));
+            }
+            // 关键：追加前就判定，保证缓冲绝不超过上限。
+            if buf.len().saturating_add(piece.len()) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("帧超过 {max_bytes} 字节上限"),
+                ));
+            }
+            let consumed = piece.len();
+            buf.extend_from_slice(&piece);
+            reader.consume(consumed);
+            if newline {
+                break;
             }
         }
         // 去掉行尾（兼容 CRLF：Windows 上若有进程重定向过 stdout 就可能出现）
@@ -328,4 +361,83 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     BufReader::with_capacity(1 << 20, reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn reader(bytes: &[u8]) -> BufReader<&[u8]> {
+        // 小容量强制真实的分块读取路径（每块不足一整行）。
+        BufReader::with_capacity(4, bytes)
+    }
+
+    #[tokio::test]
+    async fn read_frame_parses_crlf_and_skips_blank_lines() {
+        let mut input = reader(b"\n\r\n{\"id\":7,\"method\":\"ping\"}\r\n");
+        let frame = read_frame(&mut input).await.expect("frame should parse").expect("not EOF");
+        assert_eq!(frame.id, 7);
+        assert_eq!(frame.kind(), FrameKind::Request);
+        assert!(read_frame(&mut input).await.expect("EOF should be clean").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_frame_reports_truncated_frame_at_eof() {
+        let mut input = reader(b"{\"id\":7,\"method\"");
+        let error = read_frame(&mut input).await.expect_err("half frame must fail");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn read_frame_rejects_invalid_json_as_invalid_data() {
+        let mut input = reader(b"not-json\n");
+        let error = read_frame(&mut input).await.expect_err("bad json must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 核心回归测试：写端保持打开且不发送换行时，读取必须在达到上限时立即失败。
+    /// 这能区分真正的有界读取与「读到 EOF 后才发现超限」的实现。
+    #[tokio::test]
+    async fn read_frame_is_bounded_when_peer_never_sends_newline() {
+        let (mut writer, stream) = tokio::io::duplex(1024);
+        let writer_task = tokio::spawn(async move {
+            writer
+                .write_all(&vec![b'x'; 512])
+                .await
+                .expect("peer should write oversized unterminated input");
+            // 保持写端打开：read_frame 不能依赖 EOF 才返回。
+            std::future::pending::<()>().await;
+        });
+        let mut input = BufReader::with_capacity(4, stream);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_with_limit(&mut input, 64),
+        )
+        .await;
+        // 无论断言成功还是超时，都先关闭写端，避免测试遗留后台任务。
+        writer_task.abort();
+        let _ = writer_task.await;
+
+        let error = result
+            .expect("oversized unterminated frame must fail before peer closes")
+            .expect_err("unterminated oversized line must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("64"), "error should name the enforced limit");
+    }
+
+    /// 一个恰好等于上限（含换行）的帧必须仍然可读，边界不留 off-by-one。
+    #[tokio::test]
+    async fn read_frame_accepts_frame_exactly_at_limit() {
+        let frame = Frame { id: 1, method: Some("ping".into()), ..Default::default() };
+        let mut line = serde_json::to_vec(&frame).expect("serialize");
+        line.push(b'\n');
+        let limit = line.len();
+        let mut input = reader(&line);
+        let parsed = read_frame_with_limit(&mut input, limit)
+            .await
+            .expect("frame at exact limit should parse")
+            .expect("not EOF");
+        assert_eq!(parsed.id, 1);
+    }
 }
