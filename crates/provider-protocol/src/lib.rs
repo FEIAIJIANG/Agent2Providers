@@ -35,6 +35,7 @@ pub mod methods;
 pub mod model;
 pub mod provider;
 pub mod proxy;
+pub mod video;
 
 pub use account::{
     AccountSecret, AccountView, CheckinOutcome, CheckinReport, LoginCallback, LoginCancel,
@@ -60,6 +61,10 @@ pub use provider::{
     ProviderInfo,
 };
 pub use proxy::WireProxy;
+pub use video::{
+    validated_upstream_task_id, VideoChunk, VideoChunkRequest, VideoTaskCapabilities,
+    VideoTaskError, VideoTaskErrorClass, VideoTaskSnapshot, VideoTaskStatus, VideoTaskSubmission,
+};
 
 /// 握手时网关告知插件的运行环境。
 ///
