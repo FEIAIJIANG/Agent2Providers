@@ -139,3 +139,8 @@ windows = { version = "0.61", features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+# `#[tokio::test(start_paused = true)]`：让 30s 的 Runtime 锁等待期限在测试里
+# 借助暂停时钟确定性到期，无需真的等 30 秒，也不改生产超时值。
+tokio = { version = "1", features = ["test-util"] }
+

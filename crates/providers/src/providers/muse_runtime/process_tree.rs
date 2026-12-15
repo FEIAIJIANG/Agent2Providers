@@ -118,6 +118,13 @@ mod platform {
         job: Option<HANDLE>,
     }
 
+    // SAFETY: `PendingTree` 独占刚创建、尚未分配给任何进程的 Job 句柄；除本
+    // 结构外没有别名，Win32 句柄操作/关闭可在任意线程调用。`HANDLE` 是
+    // `*mut c_void` 新类型，不会自动实现 `Send`，但句柄本体按所有权可跨线程
+    // 传递（与 std 的进程句柄一致）。缺了这个实现，Windows 下会在
+    // `Mutex<Option<BrowserRuntime>>` 与 `SendFuture` 边界上编译失败。
+    unsafe impl Send for PendingTree {}
+
     impl PendingTree {
         /// 建独立 Job 并设置 `KILL_ON_JOB_CLOSE`。
         pub(super) fn prepare(_command: &mut Command) -> Result<Self, String> {
@@ -177,6 +184,13 @@ mod platform {
     pub struct ProcessTree {
         job: Option<HANDLE>,
     }
+
+    // SAFETY: `ProcessTree` 独占本 Runtime 的 Job 句柄（`Option` + `take`
+    // 保证只关闭一次，无共享别名）；Win32 Job 操作与 `CloseHandle` 可在任意
+    // 线程调用。`HANDLE` 内含裸指针不会自动 `Send`，但句柄所有权语义上是
+    // `Send` 的：它就是 `BrowserRuntime` 的一部分，随 `tokio::sync::Mutex` 与
+    // `SendFuture` 跨任务移动。
+    unsafe impl Send for ProcessTree {}
 
     impl ProcessTree {
         /// Job 里当前存活的进程数（含刚终止尚未清账的）。

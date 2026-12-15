@@ -1,6 +1,6 @@
 //! Bounded media extraction from a fixed Muse assistant attachment.
 //! Large bytes are returned as small base64 chunks, never as one native-helper response.
-use super::{cdp_command_for_target, valid_account_key, BrowserRuntime};
+use super::{cdp_command_for_target, lock_runtime, valid_account_key, BrowserRuntime};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,7 +38,7 @@ pub(super) async fn begin_upload(
     if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") || size == 0 || size > 10 * 1024 * 1024 {
         return Err("参考素材仅支持 PNG/JPEG/WebP，单张不得超过 10 MiB".to_string());
     }
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
     let context = runtime.contexts.get_mut(account_key)
@@ -87,7 +87,7 @@ pub(super) async fn write_upload_chunk(
     if bytes.is_empty() || bytes.len() as u64 > MAX_CHUNK_BYTES {
         return Err("参考素材分块必须在 1 至 48 KiB 之间".to_string());
     }
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     let context = runtime.contexts.get_mut(account_key)
         .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -112,7 +112,7 @@ pub(super) async fn attach_upload(
         return Err("宿主账号标识无效".to_string());
     }
     let (port, target_id, path, size, offset, mime) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -185,7 +185,7 @@ async fn discard_upload(
     upload_id: &str,
 ) -> Result<(), String> {
     let dir = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
@@ -203,7 +203,7 @@ pub(super) async fn clear_uploads(
         return Err("宿主账号标识无效".to_string());
     }
     let (target, dirs) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -211,7 +211,7 @@ pub(super) async fn clear_uploads(
     };
     if let Some(target) = target {
         let (port, _) = {
-            let slot = browser.lock().await;
+            let slot = lock_runtime(browser).await?;
             let runtime = slot.as_ref().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
             (runtime.port, ())
         };
@@ -255,7 +255,7 @@ async fn image_sources(
     account_key: &str,
 ) -> Result<Vec<String>, String> {
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await {
             return Err("Chromium Runtime 已停止".to_string());
@@ -290,7 +290,7 @@ async fn submit_image_prompt(
     prompt: &str,
 ) -> Result<(), String> {
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await {
             return Err("Chromium Runtime 已停止".to_string());
@@ -342,7 +342,7 @@ async fn wait_for_new_image(
     baseline: &[String],
 ) -> Result<(), String> {
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -414,7 +414,7 @@ async fn video_sources(
     account_key: &str,
 ) -> Result<Vec<String>, String> {
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
         let context = runtime.contexts.get_mut(account_key)
@@ -480,7 +480,7 @@ async fn video_cancel_requested(
     account_key: &str,
     task_id: &str,
 ) -> Result<bool, String> {
-    let mut slot = browser.lock().await;
+    let mut slot = lock_runtime(browser).await?;
     let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
     let context = runtime.contexts.get_mut(account_key)
         .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -498,7 +498,7 @@ pub(super) async fn cancel_video_generation(
         return Err("宿主账号或视频任务标识无效".to_string());
     }
     let target = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await {
             return Err("Chromium Runtime 已停止".to_string());
@@ -531,7 +531,7 @@ async fn wait_for_new_video(
     baseline: &[String],
 ) -> Result<(), String> {
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -603,7 +603,7 @@ pub(super) async fn generate_video(
         return Err("视频任务 ID 无效".to_string());
     }
     {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -648,7 +648,7 @@ pub(super) async fn generate_video(
     }.await;
 
     {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         if let Some(runtime) = slot.as_mut() {
             if let Some(context) = runtime.contexts.get_mut(account_key) {
                 if context.active_video_task.as_deref() == Some(task_id) {
@@ -669,7 +669,7 @@ pub(super) async fn prepare_latest_video(
 ) -> Result<Value, String> {
     if !valid_account_key(account_key) { return Err("账号标识格式无效".to_string()); }
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
         if !runtime.is_running().await { return Err("Chromium Runtime 已停止".to_string()); }
         let context = runtime.contexts.get_mut(account_key)
@@ -734,7 +734,7 @@ pub(super) async fn prepare_latest_video(
     let size = state["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_VIDEO_BYTES)
         .ok_or_else(|| "视频长度无效".to_string())?;
     {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
@@ -754,7 +754,7 @@ pub(super) async fn prepare_latest_image(
         return Err("账号标识格式无效".to_string());
     }
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await {
             return Err("Chromium Runtime 已停止".to_string());
@@ -815,7 +815,7 @@ pub(super) async fn prepare_latest_image(
     let size = state["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_MEDIA_BYTES)
         .ok_or_else(|| "图片长度无效".to_string())?;
     {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
@@ -841,7 +841,7 @@ pub(super) async fn read_chunk(
         return Err("媒体分块大小必须在 1 至 48 KiB 之间".to_string());
     }
     let (port, target_id, handle) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         if !runtime.is_running().await {
             return Err("Chromium Runtime 已停止".to_string());
@@ -911,7 +911,7 @@ pub(super) async fn clear(
         return Err("账号标识格式无效".to_string());
     }
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 不存在".to_string())?;
@@ -934,7 +934,7 @@ pub(super) async fn clear(
         return Err("浏览器中的媒体资源未能释放".to_string());
     }
     {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot.as_mut().ok_or_else(|| "Chromium Runtime 已停止".to_string())?;
         let context = runtime.contexts.get_mut(account_key)
             .ok_or_else(|| "Muse BrowserContext 已销毁".to_string())?;
@@ -986,7 +986,7 @@ mod tests {
         ensure_context(&browser, "media-test", Some("direct://".to_string()))
             .await.expect("isolated media BrowserContext should be created");
         let (port, context_id) = {
-            let slot = browser.lock().await;
+            let slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let runtime = slot.as_ref().expect("Chromium runtime");
             (runtime.port, runtime.contexts["media-test"].id.clone())
         };
@@ -1035,7 +1035,7 @@ mod tests {
         })).await.expect("fake media page should be created");
         let target_id = target["targetId"].as_str().expect("page target id").to_string();
         {
-            let mut slot = browser.lock().await;
+            let mut slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             slot.as_mut().expect("Chromium runtime")
                 .contexts.get_mut("media-test").expect("media context").target_id = Some(target_id.clone());
         }
@@ -1068,7 +1068,7 @@ mod tests {
             .await.expect("reference image should attach through Chromium file input");
         assert_eq!(attached["attached"], true);
         {
-            let slot = browser.lock().await;
+            let slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let runtime = slot.as_ref().expect("Chromium runtime");
             let upload = runtime.contexts["media-test"].uploads.get("ref-0")
                 .expect("reference file should remain until generation completes");
@@ -1087,7 +1087,7 @@ mod tests {
         assert_eq!(chunk["mime"], "image/png");
         assert!(!chunk["data"].as_str().unwrap_or("").is_empty());
         {
-            let slot = browser.lock().await;
+            let slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let runtime = slot.as_ref().expect("Chromium runtime");
             assert!(runtime.contexts["media-test"].uploads.is_empty(),
                 "reference upload handles should be cleared after generation");
@@ -1118,7 +1118,7 @@ mod tests {
             "returnByValue":true
         })).await.expect("fake Muse stop control should be added");
         {
-            let mut slot = browser.lock().await;
+            let mut slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let context = slot.as_mut().expect("Chromium runtime")
                 .contexts.get_mut("media-test").expect("media context");
             context.active_video_task = Some("task-cancel-1".to_string());
@@ -1133,7 +1133,7 @@ mod tests {
         })).await.expect("stop click should be observable");
         assert_eq!(clicked["result"]["value"], true);
         {
-            let mut slot = browser.lock().await;
+            let mut slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let context = slot.as_mut().expect("Chromium runtime")
                 .contexts.get_mut("media-test").expect("media context");
             context.active_video_task = None;
@@ -1148,5 +1148,102 @@ mod tests {
         assert_eq!(MAX_CHUNK_BYTES, 48 * 1024);
         assert!(MAX_CHUNK_BYTES * 4 / 3 < 256 * 1024);
         assert_eq!(MAX_MEDIA_BYTES, 32 * 1024 * 1024);
+    }
+
+    /// 锁被占用时，Media 上传/读取/清理/视频取消入口都必须经有界锁超时返回，
+    /// 错误里不得把锁超时误报成「浏览器已关闭」，槽位也不得被改写。
+    ///
+    /// 用暂停时钟把 30s 的生产期限确定性推进到期，不真正等待、也不改超时值。
+    #[tokio::test(start_paused = true)]
+    async fn media_operations_time_out_on_runtime_lock_without_claiming_closure() {
+        let browser = Mutex::new(None);
+        let guard = browser.lock().await;
+
+        let upload_error = begin_upload(&browser, "acct-1", "upload-1", "image/png", 16)
+            .await
+            .expect_err("持锁期间上传入口必须锁超时");
+        let read_error = read_chunk(&browser, "acct-1", "media-1", 0, 16)
+            .await
+            .expect_err("持锁期间读取入口必须锁超时");
+        let clear_error = clear(&browser, "acct-1", "media-1")
+            .await
+            .expect_err("持锁期间清理入口必须锁超时");
+        let cancel_error = cancel_video_generation(&browser, "acct-1", "task-1")
+            .await
+            .expect_err("持锁期间视频取消入口必须锁超时");
+
+        for error in [&upload_error, &read_error, &clear_error, &cancel_error] {
+            assert!(error.contains("锁超时"), "错误应指明锁等待超时：{error}");
+            for wrong in ["已停止", "尚未启动", "已关闭", "未启动"] {
+                assert!(
+                    !error.contains(wrong),
+                    "锁超时不得误报成浏览器状态（{wrong}）：{error}"
+                );
+            }
+        }
+
+        drop(guard);
+        // 锁超时路径从未拿到 guard，槽位必须保持原样（句柄 / 状态不被改写）。
+        let slot = browser.lock().await;
+        assert!(slot.is_none(), "锁超时不得改写 Runtime 槽位或释放句柄");
+    }
+
+    /// 锁释放后等待中的 Media 操作必须继续原逻辑（拿到的是「未启动」语义错误，
+    /// 而不是锁超时）。
+    #[tokio::test]
+    async fn media_operation_resumes_after_runtime_lock_is_released() {
+        let browser = std::sync::Arc::new(Mutex::new(None::<BrowserRuntime>));
+        let guard = browser.lock().await;
+        let waiting_browser = browser.clone();
+        let mut waiting = tokio::spawn(async move {
+            read_chunk(&waiting_browser, "acct-1", "media-1", 0, 16).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "持锁期间 Media 操作必须在锁上等待");
+        drop(guard);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+            .await
+            .expect("锁释放后操作必须有界返回")
+            .expect("task 不应 panic");
+        let error = outcome.expect_err("空 Runtime 槽位应返回未启动错误");
+        assert!(error.contains("尚未启动"), "锁释放后应继续原逻辑：{error}");
+        assert!(!error.contains("锁超时"), "锁已释放不应再报超时：{error}");
+    }
+
+    /// Media 取消与 Runtime stop 并发：共用同一把有界锁，互不绕过、互不死锁。
+    #[tokio::test]
+    async fn media_cancel_and_runtime_stop_serialize_without_deadlock() {
+        use super::super::stop_browser;
+
+        let browser = std::sync::Arc::new(Mutex::new(None::<BrowserRuntime>));
+        let guard = browser.lock().await;
+        let cancel_browser = browser.clone();
+        let stop_handle = browser.clone();
+        let mut cancel = tokio::spawn(async move {
+            cancel_video_generation(&cancel_browser, "acct-1", "task-1").await
+        });
+        let mut stop = tokio::spawn(async move { stop_browser(&stop_handle).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!cancel.is_finished(), "media cancel 必须等待 Runtime 锁，不能绕过");
+        assert!(!stop.is_finished(), "runtime stop 必须与 media 共用同一把锁");
+        drop(guard);
+
+        let cancel_outcome = tokio::time::timeout(Duration::from_secs(2), &mut cancel)
+            .await
+            .expect("锁释放后 media cancel 必须有界返回")
+            .expect("cancel task 不应 panic");
+        let stop_outcome = tokio::time::timeout(Duration::from_secs(2), &mut stop)
+            .await
+            .expect("锁释放后 stop 必须有界返回")
+            .expect("stop task 不应 panic");
+
+        let cancel_error = cancel_outcome.expect_err("空槽位时 cancel 不得报告成功");
+        assert!(cancel_error.contains("尚未启动"), "{cancel_error}");
+        let stopped = stop_outcome.expect("空槽位 stop 必须成功");
+        assert_eq!(stopped["stopped"], false);
+        assert_eq!(stopped["running"], false);
+        assert!(browser.lock().await.is_none(), "并发路径不得改写槽位");
     }
 }

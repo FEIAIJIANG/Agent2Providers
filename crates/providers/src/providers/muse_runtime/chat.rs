@@ -1,5 +1,5 @@
 //! Muse 页面聊天操作。仅暴露固定页面、固定选择器和受限文本输入。
-use super::{cdp_command_for_target, valid_account_key, BrowserRuntime};
+use super::{cdp_command_for_target, lock_runtime, valid_account_key, BrowserRuntime};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -24,7 +24,7 @@ pub async fn send(
         return Err("聊天文本为空或超过 32 KiB 限制".to_string());
     }
     let (port, target_id) = {
-        let mut slot = browser.lock().await;
+        let mut slot = lock_runtime(browser).await?;
         let runtime = slot
             .as_mut()
             .ok_or_else(|| "Chromium Runtime 尚未启动".to_string())?;
@@ -189,7 +189,7 @@ mod tests {
             .await
             .expect("isolated chat BrowserContext should be created");
         let (port, context_id) = {
-            let slot = browser.lock().await;
+            let slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let runtime = slot.as_ref().expect("Chromium runtime");
             (
                 runtime.port,
@@ -227,7 +227,7 @@ mod tests {
             .expect("page target id")
             .to_string();
         {
-            let mut slot = browser.lock().await;
+            let mut slot = lock_runtime(&browser).await.expect("Runtime lock should stay available in tests");
             let runtime = slot.as_mut().expect("Chromium runtime");
             runtime.contexts.get_mut("chat-test").expect("chat context").target_id =
                 Some(target_id.clone());
@@ -279,5 +279,90 @@ mod tests {
         assert!(encoded.starts_with('"'));
         assert!(encoded.ends_with('"'));
         assert!(encoded.starts_with("\"hello\\\";"));
+    }
+
+    /// 锁被占用时 `chat::send` 必须经有界锁超时返回，不得误报成浏览器已关闭。
+    ///
+    /// 用暂停时钟把 30s 的生产期限确定性推进到期，不真正等待、也不改超时值。
+    #[tokio::test(start_paused = true)]
+    async fn chat_send_times_out_on_runtime_lock_without_claiming_closure() {
+        let browser = Mutex::new(None);
+        let guard = browser.lock().await;
+        let error = send(&browser, "acct-1", "hello")
+            .await
+            .expect_err("持锁期间聊天发送必须锁超时");
+
+        assert!(error.contains("锁超时"), "错误应指明锁等待超时：{error}");
+        for wrong in ["已停止", "尚未启动", "已关闭", "未启动"] {
+            assert!(
+                !error.contains(wrong),
+                "锁超时不得误报成浏览器状态（{wrong}）：{error}"
+            );
+        }
+
+        drop(guard);
+        assert!(
+            browser.lock().await.is_none(),
+            "锁超时不得改写 Runtime 槽位或释放句柄"
+        );
+    }
+
+    /// 锁释放后等待中的 `chat::send` 必须继续原逻辑（得到「未启动」语义错误，
+    /// 而不是锁超时）。
+    #[tokio::test]
+    async fn chat_send_resumes_after_runtime_lock_is_released() {
+        let browser = std::sync::Arc::new(Mutex::new(None::<BrowserRuntime>));
+        let guard = browser.lock().await;
+        let waiting_browser = browser.clone();
+        let mut waiting = tokio::spawn(async move {
+            send(&waiting_browser, "acct-1", "hello").await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "持锁期间 chat.send 必须在锁上等待");
+        drop(guard);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+            .await
+            .expect("锁释放后 chat.send 必须有界返回")
+            .expect("task 不应 panic");
+        let error = outcome.expect_err("空 Runtime 槽位应返回未启动错误");
+        assert!(error.contains("尚未启动"), "锁释放后应继续原逻辑：{error}");
+        assert!(!error.contains("锁超时"), "锁已释放不应再报超时：{error}");
+    }
+
+    /// `chat::send` 与 Runtime stop 并发：共用同一把有界锁，互不绕过、互不死锁。
+    #[tokio::test]
+    async fn chat_send_and_runtime_stop_serialize_without_deadlock() {
+        use super::super::stop_browser;
+
+        let browser = std::sync::Arc::new(Mutex::new(None::<BrowserRuntime>));
+        let guard = browser.lock().await;
+        let send_browser = browser.clone();
+        let stop_handle = browser.clone();
+        let mut sending = tokio::spawn(async move {
+            send(&send_browser, "acct-1", "hello").await
+        });
+        let mut stop = tokio::spawn(async move { stop_browser(&stop_handle).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!sending.is_finished(), "chat.send 必须等待 Runtime 锁，不能绕过");
+        assert!(!stop.is_finished(), "runtime stop 必须与 chat 共用同一把锁");
+        drop(guard);
+
+        let send_outcome = tokio::time::timeout(Duration::from_secs(2), &mut sending)
+            .await
+            .expect("锁释放后 chat.send 必须有界返回")
+            .expect("send task 不应 panic");
+        let stop_outcome = tokio::time::timeout(Duration::from_secs(2), &mut stop)
+            .await
+            .expect("锁释放后 stop 必须有界返回")
+            .expect("stop task 不应 panic");
+
+        let send_error = send_outcome.expect_err("空槽位时 chat.send 不得报告成功");
+        assert!(send_error.contains("尚未启动"), "{send_error}");
+        let stopped = stop_outcome.expect("空槽位 stop 必须成功");
+        assert_eq!(stopped["stopped"], false);
+        assert_eq!(stopped["running"], false);
+        assert!(browser.lock().await.is_none(), "并发路径不得改写槽位");
     }
 }
