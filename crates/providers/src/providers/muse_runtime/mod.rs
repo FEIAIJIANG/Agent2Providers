@@ -5,6 +5,7 @@
 
 mod chat;
 mod media;
+mod process_tree;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,10 @@ use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+
+use process_tree::{
+    settle_process_tree, NoTree, PendingTree, ProcessTree, ProcessTreeControl, TreeOutcome,
+};
 
 pub const ID: &str = "muse-runtime";
 pub const HELPER_ID: &str = "muse.browser.v1";
@@ -53,6 +58,9 @@ pub struct MuseRuntimeProvider {
 
 struct BrowserRuntime {
     child: Child,
+    /// 本 Runtime 专属的进程树边界（Windows: 独立 Job；Ubuntu: 独立进程组）。
+    /// 生命周期与 Runtime 一致：只在确认整棵树退出且 profile 已清理后才释放。
+    tree: ProcessTree,
     profile_dir: PathBuf,
     port: u16,
     contexts: HashMap<String, BrowserContext>,
@@ -89,6 +97,9 @@ const VERIFY_SESSION_BUDGET: Duration = Duration::from_secs(20);
 const CDP_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// 进程退出宽限：`Browser.close` 之后 Chromium 需要时间回收渲染/GPU 子进程。
 const PROCESS_EXIT_GRACE: Duration = Duration::from_secs(5);
+/// 进程树清理宽限：launcher 已退出但树里仍有存活子进程时，定向终止后
+/// 轮询确认树清空的上限。超时即报错并保留 runtime 与 profile。
+const TREE_EXIT_GRACE: Duration = Duration::from_secs(5);
 /// 临时 profile 目录删除的重试次数与间隔。
 ///
 /// Windows 上文件句柄的释放略晚于 `wait()` 返回，一次删不掉不代表永久删不掉；
@@ -132,6 +143,9 @@ impl ExitPath {
 #[derive(Debug)]
 struct BrowserStopReport {
     exit_path: ExitPath,
+    /// launcher 退出后进程树里仍有存活子进程，且已对**本 Runtime 的**树定向
+    /// 终止并确认清空。为 `false` 表示树在 launcher 退出时已自然清空。
+    tree_terminated: bool,
     warnings: Vec<String>,
 }
 
@@ -225,7 +239,11 @@ where
 
     match process.has_exited() {
         // 已经退出：不碰 CDP、不重复发信号 —— 重复 stop / shutdown 必须幂等。
-        Ok(true) => return Ok(BrowserStopReport { exit_path: ExitPath::AlreadyExited, warnings }),
+        Ok(true) => return Ok(BrowserStopReport {
+            exit_path: ExitPath::AlreadyExited,
+            tree_terminated: false,
+            warnings,
+        }),
         Ok(false) => {}
         // 状态未知：按「可能还活着」处理，继续走关闭流程。
         Err(message) => warnings.push(message),
@@ -245,7 +263,11 @@ where
 
     if cdp_closed {
         match process.wait_exit(exit_grace).await {
-            Ok(()) => return Ok(BrowserStopReport { exit_path: ExitPath::CdpClosed, warnings }),
+            Ok(()) => return Ok(BrowserStopReport {
+                exit_path: ExitPath::CdpClosed,
+                tree_terminated: false,
+                warnings,
+            }),
             // Browser.close 已应答但进程没退：不能在这里死等，转终止信号兜底。
             Err(message) => {
                 warnings.push(format!("Browser.close 已返回但进程未退出: {message}"));
@@ -263,6 +285,7 @@ where
                 warnings.push(format!("{message}（复查确认进程已退出）"));
                 Ok(BrowserStopReport {
                     exit_path: ExitPath::SignalFailedButExited,
+                    tree_terminated: false,
                     warnings,
                 })
             }
@@ -278,7 +301,11 @@ where
     }
 
     match process.wait_exit(exit_grace).await {
-        Ok(()) => Ok(BrowserStopReport { exit_path: ExitPath::Signalled, warnings }),
+        Ok(()) => Ok(BrowserStopReport {
+            exit_path: ExitPath::Signalled,
+            tree_terminated: false,
+            warnings,
+        }),
         Err(message) => Err(format!(
             "已发出终止信号，但进程未在 {}ms 内回收: {message}。诊断: {}",
             exit_grace.as_millis(),
@@ -314,37 +341,69 @@ async fn remove_profile_dir(path: &Path) -> Result<(), String> {
 
 /// 关闭一台浏览器并清理它的临时 profile。
 ///
-/// 顺序是硬约束：**确认进程退出 → 才删目录**。删不掉就返回 `Err`，让调用方
-/// 知道还有残留，而不是报一个假的成功。
-async fn shutdown_browser<P>(
+/// 顺序是硬约束：
+/// 1. 确认 launcher 退出（CDP 优先，信号兜底 —— 见 [`terminate_browser`]）；
+/// 2. 确认**进程树**清空（renderer/GPU 可能比 launcher 活得久）：仍有存活
+///    成员就对本 Runtime 的 Job / 进程组定向终止，并轮询到清空或超时；
+/// 3. 只有树确认清空才删 profile 目录（Windows 上被存活子进程锁住必失败）；
+/// 4. 只有 profile 删掉才释放进程树边界句柄。
+///
+/// 任何一步失败都返回 `Err`，调用方保留 runtime 与 profile（见
+/// [`release_after_stop`]），不谎报清理成功。
+async fn shutdown_browser<P, T>(
     process: &mut P,
+    tree: &mut T,
     profile_dir: &Path,
     close: SendFuture<'_, Value>,
     cdp_grace: Duration,
     exit_grace: Duration,
+    tree_grace: Duration,
 ) -> Result<BrowserStopReport, String>
 where
     P: BrowserProcess + ?Sized,
+    T: ProcessTreeControl + ?Sized,
 {
-    let report = terminate_browser(process, close, cdp_grace, exit_grace).await?;
+    let mut report = terminate_browser(process, close, cdp_grace, exit_grace).await?;
+    match settle_process_tree(tree, tree_grace).await? {
+        TreeOutcome::AlreadyEmpty => {}
+        TreeOutcome::Terminated => {
+            report.tree_terminated = true;
+            report.warnings.push(format!(
+                "Chromium launcher 已退出但仍有子进程存活，已定向终止本实例进程树（{}）",
+                tree.describe()
+            ));
+        }
+    }
     remove_profile_dir(profile_dir).await?;
+    tree.release();
     Ok(report)
 }
 
-/// 启动失败时回收半启动的浏览器：终止信号兜底 → 有界等待 → 确认退出后才删目录。
-/// 返回值是给调用方拼错误串用的，附带清理是否成功。
+/// 启动失败时回收半启动的浏览器：终止信号兜底 → 有界等待 → 确认退出与
+/// 进程树清空后才删目录。返回值是给调用方拼错误串用的，附带清理是否成功。
 ///
 /// 与正常关闭共用 [`shutdown_browser`]，因此同样是「发送不等待、等待有上限」。
-async fn abandon_failed_launch<P>(
-    child: &mut P, profile_dir: &Path, reason: &str,
+async fn abandon_failed_launch<P, T>(
+    child: &mut P, tree: &mut T, profile_dir: &Path, reason: &str,
 ) -> String
 where
     P: BrowserProcess + ?Sized,
+    T: ProcessTreeControl + ?Sized,
 {
     // 启动阶段拿不到 CDP 端口（DevToolsActivePort 还没写出来），用一个必然
     // 失败的 close 让统一收尾走终止信号兜底，避免复制第二份清理逻辑。
     let close: SendFuture<'_, Value> = Box::pin(async { Err("启动阶段尚无 CDP 端点".to_string()) });
-    match shutdown_browser(child, profile_dir, close, CDP_CLOSE_GRACE, PROCESS_EXIT_GRACE).await {
+    match shutdown_browser(
+        child,
+        tree,
+        profile_dir,
+        close,
+        CDP_CLOSE_GRACE,
+        PROCESS_EXIT_GRACE,
+        TREE_EXIT_GRACE,
+    )
+    .await
+    {
         Ok(report) => format!("{reason}（进程已回收: {}）", report.summary()),
         Err(message) => format!("{reason}；清理未完成: {message}"),
     }
@@ -366,8 +425,8 @@ fn release_after_stop<T>(
 impl BrowserRuntime {
     /// 关闭浏览器并回收 profile 目录。
     ///
-    /// 返回 `Err` 表示资源**未确认释放**（进程仍在，或目录没删掉）。调用方
-    /// 必须保留 runtime 以便重试，不得把它当成已清理。
+    /// 返回 `Err` 表示资源**未确认释放**（进程仍在、进程树未清空，或目录没
+    /// 删掉）。调用方必须保留 runtime 以便重试，不得把它当成已清理。
     async fn stop(&mut self) -> Result<BrowserStopReport, String> {
         let port = self.port;
         let close: SendFuture<'_, Value> = Box::pin(async move {
@@ -375,10 +434,12 @@ impl BrowserRuntime {
         });
         shutdown_browser(
             &mut self.child,
+            &mut self.tree,
             &self.profile_dir,
             close,
             CDP_CLOSE_GRACE,
             PROCESS_EXIT_GRACE,
+            TREE_EXIT_GRACE,
         )
         .await
     }
@@ -506,7 +567,8 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
 
     let executable = find_chromium().ok_or_else(|| "未在 PATH 中找到 Chromium/Chrome；请先安装浏览器并配置 PATH".to_string())?;
     let profile_dir = new_profile_dir()?;
-    let mut child = match Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--no-first-run")
@@ -522,11 +584,25 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+
+    // 进程树边界必须在 spawn **之前**准备好（Windows 上先建 Job；Unix 上先
+    // 设置独立进程组）。失败就不启动，避免一个没有边界、之后清不掉的浏览器。
+    let pending_tree = match PendingTree::prepare(&mut command) {
+        Ok(pending) => pending,
+        Err(message) => {
+            let cleanup = remove_profile_dir(&profile_dir).await
+                .err()
+                .map(|error| format!("；{error}"))
+                .unwrap_or_default();
+            return Err(format!("{message}{cleanup}"));
+        }
+    };
+
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
+            // `pending_tree` 在此 drop（Windows 会关闭 Job 句柄，不留泄漏）。
             // 进程没起来，目录里没有活着的句柄；但仍不谎报清理结果。
             let cleanup = remove_profile_dir(&profile_dir).await
                 .err()
@@ -538,6 +614,21 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
         }
     };
 
+    // spawn 之后立刻把 launcher 纳入边界。注意：Windows 上是「先 spawn 再
+    // 分配」，理论上存在 launcher 在分配前派生子进程的极短窗口（见
+    // `process_tree` 模块头部的限制说明），这里不宣称原子覆盖。
+    let mut tree = match pending_tree.attach(&child) {
+        Ok(tree) => tree,
+        Err(message) => {
+            // 边界建不起来就不假装有保证：按启动失败回收（此路径退化为
+            // 仅对 launcher 收尾，错误串里写明原因）。
+            let mut detached = NoTree;
+            return Err(
+                abandon_failed_launch(&mut child, &mut detached, &profile_dir, &message).await
+            );
+        }
+    };
+
     let active_port = profile_dir.join("DevToolsActivePort");
     let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -545,18 +636,18 @@ async fn start_browser(browser: &Mutex<Option<BrowserRuntime>>) -> Result<Value,
             if let Some(port) = contents.lines().next().and_then(|line| line.parse::<u16>().ok())
                 .filter(|port| *port > 0)
             {
-                *slot = Some(BrowserRuntime { child, profile_dir, port, contexts: HashMap::new() });
+                *slot = Some(BrowserRuntime { child, tree, profile_dir, port, contexts: HashMap::new() });
                 return Ok(json!({ "running": true, "reused": false }));
             }
         }
         if !matches!(child.try_wait(), Ok(None)) {
             return Err(
-                abandon_failed_launch(&mut child, &profile_dir, "Chromium 已启动但未能建立 DevTools 端点").await
+                abandon_failed_launch(&mut child, &mut tree, &profile_dir, "Chromium 已启动但未能建立 DevTools 端点").await
             );
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(
-                abandon_failed_launch(&mut child, &profile_dir, "等待 Chromium 启动超时").await
+                abandon_failed_launch(&mut child, &mut tree, &profile_dir, "等待 Chromium 启动超时").await
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1249,6 +1340,7 @@ async fn stop_browser_with_lock_limit(
         "running": false,
         "stopped": true,
         "exit_path": report.exit_path.as_str(),
+        "tree_terminated": report.tree_terminated,
         "warnings": report.warnings,
     }))
 }
@@ -1936,11 +2028,73 @@ mod tests {
         }
     }
 
+    /// 进程树替身：与 `FakeProcess` 同一思路，驱动「launcher 已退出但子进程
+    /// 仍存活 / 树清不掉 / 状态查不到」这些路径，不启动任何真实进程。
+    #[derive(Default)]
+    struct FakeTree {
+        /// 当前存活成员数（launcher 之外）。
+        survivors: u32,
+        /// 定向终止后仍剩下的成员数（默认 0 = 终止即清空）。
+        survivors_after_terminate: u32,
+        terminations: u32,
+        queries: u32,
+        released: bool,
+        fail_query: bool,
+        fail_terminate: bool,
+    }
+
+    impl FakeTree {
+        /// 有残留子进程的树（launcher 已退出后幸存 renderer 的形态）。
+        fn with_survivors(count: u32) -> Self {
+            Self { survivors: count, ..Self::default() }
+        }
+    }
+
+    impl ProcessTreeControl for FakeTree {
+        fn has_survivors(&mut self) -> Result<bool, String> {
+            self.queries += 1;
+            if self.fail_query {
+                return Err("无法查询进程树状态（测试）".to_string());
+            }
+            Ok(self.survivors > 0)
+        }
+
+        fn terminate(&mut self) -> Result<(), String> {
+            self.terminations += 1;
+            if self.fail_terminate {
+                return Err("定向终止进程树失败（测试）".to_string());
+            }
+            self.survivors = self.survivors_after_terminate;
+            Ok(())
+        }
+
+        fn release(&mut self) {
+            self.released = true;
+        }
+
+        fn describe(&self) -> String {
+            format!("fake-tree survivors={}", self.survivors)
+        }
+    }
+
+    /// 「没有残留子进程」的进程树 + 固定宽限包装：多数用例只关心 launcher
+    /// 的退出路径。
+    async fn shutdown_with_empty_tree(
+        process: &mut FakeProcess,
+        profile_dir: &Path,
+        close: SendFuture<'_, Value>,
+        cdp_grace: Duration,
+        exit_grace: Duration,
+    ) -> Result<BrowserStopReport, String> {
+        let mut tree = FakeTree::default();
+        shutdown_browser(process, &mut tree, profile_dir, close, cdp_grace, exit_grace, TEST_GRACE).await
+    }
+
     #[tokio::test]
     async fn cdp_close_reclaims_process_without_a_signal() {
         let profile = TempProfile::new("cdp-ok");
         let mut process = FakeProcess::running();
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Ok(json!({})) }),
@@ -1962,7 +2116,7 @@ mod tests {
     async fn cdp_failure_falls_back_to_signal() {
         let profile = TempProfile::new("cdp-fail");
         let mut process = FakeProcess::running();
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Err("无法连接本机 Chromium DevTools".to_string()) }),
@@ -1984,7 +2138,7 @@ mod tests {
     async fn cdp_timeout_falls_back_to_signal() {
         let profile = TempProfile::new("cdp-timeout");
         let mut process = FakeProcess::running();
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             // 永不返回的 CDP：由宽限超时打断，而不是让关闭无限挂住。
@@ -2010,7 +2164,7 @@ mod tests {
         let mut process = FakeProcess::running();
         // 第一次等待（Browser.close 之后）超时，第二次（发信号之后）成功。
         process.wait_timeouts = 1;
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Ok(json!({})) }),
@@ -2033,7 +2187,7 @@ mod tests {
         let profile = TempProfile::new("signal-fail");
         let mut process = FakeProcess::running();
         process.signal_fails = true;
-        let error = shutdown_browser(
+        let error = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Err("无法连接本机 Chromium DevTools".to_string()) }),
@@ -2057,7 +2211,7 @@ mod tests {
         let mut process = FakeProcess::running();
         process.signal_fails = true;
         process.exit_when_signal_fails = true;
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Err("CDP 不可达".to_string()) }),
@@ -2076,7 +2230,7 @@ mod tests {
         let mut process = FakeProcess::running();
         process.wait_timeouts = 1;
         let started = tokio::time::Instant::now();
-        let error = shutdown_browser(
+        let error = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Err("CDP 不可达".to_string()) }),
@@ -2102,7 +2256,7 @@ mod tests {
         let polled = Arc::new(AtomicBool::new(false));
         let flag = polled.clone();
 
-        let report = shutdown_browser(
+        let report = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async move {
@@ -2119,7 +2273,7 @@ mod tests {
         assert!(!profile.0.exists());
 
         // 第二次 stop：目录已不存在，也必须成功（不能因重复清理而报错）。
-        let second = shutdown_browser(
+        let second = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Ok(json!({})) }),
@@ -2141,7 +2295,7 @@ mod tests {
         std::fs::write(&path, b"not a directory").expect("占位文件应能创建");
 
         let mut process = FakeProcess::exited();
-        let error = shutdown_browser(
+        let error = shutdown_with_empty_tree(
             &mut process,
             &path,
             Box::pin(async { Ok(json!({})) }),
@@ -2179,7 +2333,7 @@ mod tests {
         process.wait_timeouts = u32::MAX; // 永远等不到退出
 
         let started = tokio::time::Instant::now();
-        let error = shutdown_browser(
+        let error = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async {
@@ -2206,8 +2360,9 @@ mod tests {
         let profile = TempProfile::new("launch-cleanup");
         let mut process = FakeProcess::running();
 
+        let mut tree = FakeTree::default();
         let started = tokio::time::Instant::now();
-        let message = abandon_failed_launch(&mut process, &profile.0, "等待 Chromium 启动超时").await;
+        let message = abandon_failed_launch(&mut process, &mut tree, &profile.0, "等待 Chromium 启动超时").await;
         let elapsed = started.elapsed();
 
         assert!(message.contains("进程已回收"), "成功清理必须如实说明：{message}");
@@ -2225,8 +2380,9 @@ mod tests {
         let mut process = FakeProcess::running();
         process.wait_timeouts = u32::MAX;
 
+        let mut tree = FakeTree::default();
         let started = tokio::time::Instant::now();
-        let message = abandon_failed_launch(&mut process, &profile.0, "Chromium 已启动但未能建立 DevTools 端点").await;
+        let message = abandon_failed_launch(&mut process, &mut tree, &profile.0, "Chromium 已启动但未能建立 DevTools 端点").await;
         let elapsed = started.elapsed();
 
         assert!(message.contains("清理未完成"), "必须说明清理未完成：{message}");
@@ -2242,7 +2398,7 @@ mod tests {
         let mut process = FakeProcess::running();
         process.signal_fails = true;
         process.status_fails = true;
-        let error = shutdown_browser(
+        let error = shutdown_with_empty_tree(
             &mut process,
             &profile.0,
             Box::pin(async { Err("CDP 不可达".to_string()) }),
@@ -2270,6 +2426,7 @@ mod tests {
             &mut slot,
             Ok(BrowserStopReport {
                 exit_path: ExitPath::Signalled,
+                tree_terminated: false,
                 warnings: Vec::new(),
             }),
         ).expect("成功结果应原样返回");
@@ -2403,5 +2560,204 @@ mod tests {
             started.elapsed()
         );
         drop(client);
+    }
+
+    // ── 进程树边界（fake，跨平台）────────────────────────────────
+
+    /// 只清理自己的进程树：A 的关闭不得查询/终止/释放 B 的树与 profile。
+    #[tokio::test]
+    async fn runtime_tree_cleanup_only_touches_its_own_tree() {
+        let profile_a = TempProfile::new("tree-iso-a");
+        let profile_b = TempProfile::new("tree-iso-b");
+        let mut process_a = FakeProcess::running();
+        let mut tree_a = FakeTree::with_survivors(2);
+        let mut tree_b = FakeTree::with_survivors(2);
+
+        let report = shutdown_browser(
+            &mut process_a,
+            &mut tree_a,
+            &profile_a.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect("A 应能独立关闭");
+
+        assert!(report.tree_terminated);
+        assert_eq!(tree_a.terminations, 1);
+        assert_eq!(tree_b.terminations, 0, "清理 A 不得终止 B 的进程树");
+        assert_eq!(tree_b.queries, 0, "连查询都不该触碰 B 的进程树");
+        assert_eq!(tree_b.survivors, 2, "B 的进程树必须原样存活");
+        assert!(!tree_b.released, "B 的边界句柄不得被释放");
+        assert!(profile_b.0.exists(), "B 的 profile 不得被删除");
+    }
+
+    /// CDP 正常关闭且树已空：不得触发强制终止，直接释放边界并删目录。
+    #[tokio::test]
+    async fn cdp_close_with_empty_tree_never_forces_termination() {
+        let profile = TempProfile::new("tree-clean");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree::default();
+
+        let report = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect("CDP 正常关闭应成功");
+
+        assert_eq!(report.exit_path, ExitPath::CdpClosed);
+        assert!(!report.tree_terminated, "CDP 正常关闭不触发强制终止");
+        assert_eq!(tree.terminations, 0);
+        assert_eq!(tree.queries, 1, "只做一次「树是否为空」确认");
+        assert!(tree.released, "确认清空并删完目录后才释放边界");
+        assert!(!profile.0.exists());
+    }
+
+    /// launcher 退出后子进程仍存活：必须识别、定向终止、确认清空后才删目录。
+    #[tokio::test]
+    async fn surviving_children_are_detected_and_terminated_before_profile_removal() {
+        let profile = TempProfile::new("tree-survivors");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree::with_survivors(2);
+
+        let report = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect("残留子进程应被定向终止并成功收尾");
+
+        assert_eq!(report.exit_path, ExitPath::CdpClosed);
+        assert!(report.tree_terminated, "必须标明走了进程树强制清理");
+        assert_eq!(tree.terminations, 1, "只终止一次本 Runtime 的进程树");
+        assert_eq!(tree.queries, 2, "终止前探测一次、终止后确认一次");
+        assert!(
+            report.warnings.iter().any(|item| item.contains("子进程存活")),
+            "残留子进程必须留在诊断里：{:?}", report.warnings
+        );
+        assert!(tree.released);
+        assert!(!profile.0.exists(), "确认进程树清空后才允许删 profile");
+    }
+
+    /// 进程树在宽限内清不空：返回错误，保留句柄与 profile，不谎报成功。
+    #[tokio::test]
+    async fn tree_cleanup_timeout_is_reported_and_keeps_handle_and_profile() {
+        let profile = TempProfile::new("tree-timeout");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree {
+            survivors: 1,
+            survivors_after_terminate: 1,
+            ..FakeTree::default()
+        };
+
+        let started = tokio::time::Instant::now();
+        let error = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect_err("进程树未清空必须报错");
+        let elapsed = started.elapsed();
+
+        assert!(error.contains("进程树"), "错误应指明进程树未清空：{error}");
+        assert_eq!(tree.terminations, 1, "应对进程树定向终止过");
+        assert_eq!(tree.survivors, 1, "终止后仍有存活成员");
+        assert!(!tree.released, "超时时不得释放进程树边界句柄");
+        assert!(profile.0.exists(), "进程树未清空时不得删除 profile");
+        assert!(elapsed < Duration::from_secs(2), "等待必须有界：{elapsed:?}");
+    }
+
+    /// 无法查询进程树状态：保守报错，不盲目终止、不删 profile。
+    #[tokio::test]
+    async fn tree_status_query_failure_is_reported_conservatively() {
+        let profile = TempProfile::new("tree-query-fail");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree::with_survivors(1);
+        tree.fail_query = true;
+
+        let error = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect_err("进程树状态未知时必须报错");
+
+        assert!(error.contains("无法查询进程树状态"), "{error}");
+        assert_eq!(tree.terminations, 0, "状态未知时不得盲目终止进程树");
+        assert!(profile.0.exists());
+        assert!(!tree.released);
+    }
+
+    /// 定向终止失败：错误上抛，保留 profile 与边界句柄。
+    #[tokio::test]
+    async fn tree_terminate_failure_is_reported_and_keeps_profile() {
+        let profile = TempProfile::new("tree-terminate-fail");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree::with_survivors(1);
+        tree.fail_terminate = true;
+
+        let error = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect_err("定向终止失败必须报错");
+
+        assert!(error.contains("定向终止进程树失败"), "{error}");
+        assert_eq!(tree.terminations, 1);
+        assert!(profile.0.exists(), "终止失败时 profile 必须保留");
+        assert!(!tree.released, "失败时不得释放进程树边界");
+    }
+
+    /// 带进程树清理的重复 stop 仍幂等：第二次不得再终止一次树。
+    #[tokio::test]
+    async fn repeated_stop_with_tree_cleanup_is_idempotent() {
+        let profile = TempProfile::new("tree-idem");
+        let mut process = FakeProcess::running();
+        let mut tree = FakeTree::with_survivors(1);
+
+        let first = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect("第一次 stop 应成功");
+        assert!(first.tree_terminated);
+        assert_eq!(tree.terminations, 1);
+        assert!(!profile.0.exists());
+
+        let second = shutdown_browser(
+            &mut process,
+            &mut tree,
+            &profile.0,
+            Box::pin(async { Ok(json!({})) }),
+            TEST_GRACE,
+            TEST_GRACE,
+            TEST_GRACE,
+        ).await.expect("第二次 stop 必须幂等成功");
+
+        assert_eq!(second.exit_path, ExitPath::AlreadyExited);
+        assert!(!second.tree_terminated);
+        assert_eq!(tree.terminations, 1, "重复 stop 不得重复终止进程树");
+        assert!(second.warnings.is_empty());
     }
 }

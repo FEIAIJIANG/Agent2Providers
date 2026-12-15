@@ -116,9 +116,26 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 
 # DPAPI（`CryptUnprotectData`）只有 Windows 有；非 Windows 编译到一份返回
 # 中文错误的桩（见 `crypto.rs` 的 `dpapi` 子模块）。
+# Job Objects（`CreateJobObjectW` / `AssignProcessToJobObject`）另外需要
+# `Win32_System_JobObjects`（其 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 又依赖
+# `Win32_System_Threading` 的 `IO_COUNTERS`）、`Win32_Foundation`（`HANDLE` /
+# `CloseHandle`）与 `Win32_Security`（`CreateJobObjectW` 的签名门控）。
 [target.'cfg(windows)'.dependencies]
 # 用 `windows` 而不是 `windows-sys`：这里要的是「一次调用 + 结构化错误 +
 # 释放 DPAPI 分配的内存」，windows crate 把 BOOL 包成 Result、把输出 blob
-# 包成带 Drop 的 HLOCAL。只开一个叶子 feature。
-windows = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_Registry"] }
+# 包成带 Drop 的 HLOCAL。只开需要的叶子 feature。
+windows = { version = "0.61", features = [
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# 非 Windows（CI 的 Ubuntu）按「独立进程组」清理 Chromium 进程树：
+# `killpg`/`kill` 来自 libc（tokio 本身在 unix 上就依赖它，此处只加直接引用）。
+# 只对本 Runtime 自己启动、自成进程组的子进程发信号，不做任何按进程名的全局清理。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
